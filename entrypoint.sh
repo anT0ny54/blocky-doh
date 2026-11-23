@@ -6,6 +6,7 @@ set -eu
 
 BLOCKY_PID=0
 GATEWAY_PID=0
+SLEEP_PID=0
 SHUTDOWN_DONE=0
 
 # The listener guard accepts only the project's fixed loopback DNS and HTTP
@@ -335,9 +336,9 @@ awk '
       sub(/[[:space:]]*:.*$/, "", key)
       value = line
       sub(/^[[:space:]]+[[:alnum:]_-]+[[:space:]]*:[[:space:]]*/, "", value)
-      # Only non-listener fields that do not affect the gateway fixed
-      # backend contract are allowed here. In particular, PROXY protocol
-      # changes how Blocky accepts the HTTP connection from this gateway.
+      # Only a boolean freeBind is accepted as a generic field under ports.
+      # Every other field is refused, including PROXY protocol settings,
+      # because they change how Blocky accepts the connection from this gateway.
       if (key == "freeBind" && current_indent == ports_indent) free_bind_count++
       if (key != "freeBind" || current_indent != ports_indent || free_bind_count > 1 || !is_boolean_scalar(value)) {
         unsupported_yaml = 1
@@ -420,9 +421,10 @@ validate_public_port() {
 }
 validate_public_port
 
-# The first-pass YAML guard above validates exactly one scalar ports.http key
-# at the fixed loopback backend address (127.0.0.1:8053), so no second parse is
-# needed and the two parsers cannot drift apart.
+# The YAML guard above is the only configuration parser. It already requires
+# exactly one scalar ports.http key at the fixed loopback backend address
+# (127.0.0.1:8053), the same address the gateway dials, so a mismatch stops
+# startup here instead of failing later.
 
 # Create supervision state only after configuration guards pass, so a refused
 # privileged-port configuration does not leave a stale directory in /tmp.
@@ -452,6 +454,14 @@ run_supervised() {
   exit "$status"
 }
 
+# Send TERM to one supervised process (if it was started) and reap it.
+stop_pid() {
+  [ "$1" -gt 0 ] || return 0
+  kill -TERM "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+  return 0
+}
+
 shutdown() {
   # Idempotent: the INT/TERM handler and the EXIT trap can race, and a
   # normal child exit also routes through here; after the first run this
@@ -462,14 +472,12 @@ shutdown() {
   SHUTDOWN_DONE=1
   trap '' INT TERM
   set +e
-  if [ "$GATEWAY_PID" -gt 0 ]; then
-    kill -TERM "$GATEWAY_PID" 2>/dev/null
-    wait "$GATEWAY_PID" 2>/dev/null
-  fi
-  if [ "$BLOCKY_PID" -gt 0 ]; then
-    kill -TERM "$BLOCKY_PID" 2>/dev/null
-    wait "$BLOCKY_PID" 2>/dev/null
-  fi
+  # The poll loop may be blocked on its one-second sleep; stop it too, so it
+  # does not outlive the entrypoint as an orphan. Then drain the gateway
+  # before Blocky, so Blocky keeps answering while in-flight requests finish.
+  stop_pid "$SLEEP_PID"
+  stop_pid "$GATEWAY_PID"
+  stop_pid "$BLOCKY_PID"
   rm -rf "$STATUS_DIR"
 }
 
@@ -500,6 +508,7 @@ while :; do
   # `sleep 1` delayed INT/TERM handling by up to a second. `wait` returns as
   # soon as a trapped signal arrives.
   sleep 1 &
-  wait "$!" 2>/dev/null || :
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || :
 done
 exit "$status"

@@ -607,11 +607,13 @@ func decodeDoHQuery(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 			return nil, errInvalidDNSParameter
 		}
 		dnsValues := params["dns"]
+		// Any repeated dns= is ambiguous, even when one copy is empty, so it is
+		// reported as invalid rather than as a missing parameter.
+		if len(dnsValues) > 1 {
+			return nil, errInvalidDNSParameter
+		}
 		if len(dnsValues) == 0 || dnsValues[0] == "" {
 			return nil, errMissingDNSParameter
-		}
-		if len(dnsValues) != 1 {
-			return nil, errInvalidDNSParameter
 		}
 		encoded := dnsValues[0]
 		// The strict decoder rejects padding and every byte outside the base64url

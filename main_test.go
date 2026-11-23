@@ -610,6 +610,14 @@ func TestDecodeDoHGETRejectsNonCanonicalBase64PaddingBits(t *testing.T) {
 	}
 }
 
+func TestDecodeDoHGETDuplicateDNSParameterIsInvalidEvenWhenFirstIsEmpty(t *testing.T) {
+	encoded := base64.RawURLEncoding.EncodeToString(testDNSQuery(0x98))
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/dns-query?dns=&dns="+encoded, nil)
+	if _, err := decodeDoHQuery(httptest.NewRecorder(), req); err != errInvalidDNSParameter {
+		t.Fatalf("decodeDoHQuery error=%v; want %v for a repeated dns parameter", err, errInvalidDNSParameter)
+	}
+}
+
 func TestDoHGETDecodesAndNormalizesToPOST(t *testing.T) {
 	query := testDNSQuery(0x31)
 	response := testDNSResponse(query)
