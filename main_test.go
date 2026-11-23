@@ -685,6 +685,25 @@ func TestGatewayRejectsOtherPaths(t *testing.T) {
 	}
 }
 
+func TestNonCanonicalDoHPathRedirectsWith307(t *testing.T) {
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("backend must not be called for a non-canonical path")
+	})
+	defer cleanup()
+	mux := s.routes()
+	for _, path := range []string{"//dns-query", "/a/../dns-query"} {
+		req := httptest.NewRequest(http.MethodGet, "http://gateway.test"+path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("GET %s status=%d; want 307", path, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/dns-query" {
+			t.Fatalf("GET %s Location=%q; want /dns-query", path, got)
+		}
+	}
+}
+
 func TestDoHRateLimitExceeded(t *testing.T) {
 	backendCalls := 0
 	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {

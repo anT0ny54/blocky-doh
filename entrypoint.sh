@@ -23,6 +23,28 @@ awk '
     return value
   }
 
+  # Strip one matching pair of YAML double or single quotes. A value that is
+  # not quoted at both ends, or is too short to be a quoted pair, is returned
+  # unchanged.
+  function unquote(value, first, last) {
+    if (length(value) < 2) return value
+    first = substr(value, 1, 1)
+    last = substr(value, length(value), 1)
+    if ((first == "\"" && last == "\"") || (first == single_quote && last == single_quote)) {
+      return substr(value, 2, length(value) - 2)
+    }
+    return value
+  }
+
+  # A block scalar, or a double/single-quoted value that continues onto another
+  # line, is valid YAML that this line-oriented guard cannot interpret.
+  function unsupported_scalar(value, first, last) {
+    if (value ~ /^[|>][0-9+-]*$/) return 1
+    first = substr(value, 1, 1)
+    last = substr(value, length(value), 1)
+    return (first == "\"" || first == single_quote) && last != first
+  }
+
   # Remove YAML comments only when # is outside a quoted scalar and is
   # preceded by whitespace. This keeps quoted '#' characters intact.
   function strip_yaml_comment(value, i, ch, quote, escaped) {
@@ -72,7 +94,7 @@ awk '
       line ~ ("^[[:space:]]+" single_quote "dohPath" single_quote "[[:space:]]*:")
   }
 
-  function emit_values(value, count, values, i, item, first, last) {
+  function emit_values(value, count, values, i, item) {
     value = trim_space(strip_yaml_comment(value))
     if (value == "") return
     if (substr(value, 1, 1) == "[" && substr(value, length(value), 1) == "]") {
@@ -83,14 +105,7 @@ awk '
       count = 1
     }
     for (i = 1; i <= count; i++) {
-      item = trim_space(values[i])
-      first = substr(item, 1, 1)
-      last = substr(item, length(item), 1)
-      if (length(item) >= 2 &&
-          ((first == "\"" && last == "\"") || (first == single_quote && last == single_quote))) {
-        item = substr(item, 2, length(item) - 2)
-        item = trim_space(item)
-      }
+      item = trim_space(unquote(trim_space(values[i])))
       # This small parser intentionally refuses aliases, anchors, tags, null
       # values and YAML merge keys rather than guessing at effective values.
       if (item ~ /^[&*!]/ || item ~ /(^|[[:space:]])[&*!][[:alnum:]_-]+/) {
@@ -102,7 +117,6 @@ awk '
       if (item != "") {
         if (listener == "dns" && listener_direct) dns_value_count++
         if (listener == "http" && listener_direct) http_value_count++
-        if ((listener == "tls" || listener == "https") && listener_direct) forbidden_listener = 1
       }
     }
   }
@@ -224,16 +238,11 @@ awk '
         sub(/^dohPath[[:space:]]*:[[:space:]]*/, "", value)
       }
       trimmed = trim_space(strip_yaml_comment(value))
-      first = substr(trimmed, 1, 1)
-      last = substr(trimmed, length(trimmed), 1)
       if (current_indent != ports_indent) {
         doh_path_invalid = 1
       } else {
         doh_path_count++
-        if ((first == "\"" && last == "\"") || (first == single_quote && last == single_quote)) {
-          trimmed = substr(trimmed, 2, length(trimmed) - 2)
-        }
-        if (trimmed != "/dns-query") doh_path_invalid = 1
+        if (unquote(trimmed) != "/dns-query") doh_path_invalid = 1
       }
       listener = ""
       listener_direct = 0
@@ -272,42 +281,22 @@ awk '
       }
       if (listener == "dns" && listener_direct) {
         dns_key_count++
-        dns_candidate = trimmed
-        dns_first = substr(trimmed, 1, 1)
-        dns_last = substr(trimmed, length(trimmed), 1)
-        if ((dns_first == "\"" && dns_last == "\"") ||
-            (dns_first == single_quote && dns_last == single_quote)) {
-          dns_candidate = substr(trimmed, 2, length(trimmed) - 2)
-        }
-        if (dns_candidate == "127.0.0.1:5353") dns_exact = 1
-        else dns_exact = 0
+        dns_exact = unquote(trimmed) == "127.0.0.1:5353"
       }
       if (listener == "http" && listener_direct) {
         http_key_count++
-        http_candidate = trimmed
-        http_first = substr(http_candidate, 1, 1)
-        http_last = substr(http_candidate, length(http_candidate), 1)
-        if ((http_first == "\"" && http_last == "\"") ||
-            (http_first == single_quote && http_last == single_quote)) {
-          http_candidate = substr(http_candidate, 2, length(http_candidate) - 2)
-        }
-        if (http_candidate == "127.0.0.1:8053") http_exact = 1
-        else http_exact = 0
+        http_exact = unquote(trimmed) == "127.0.0.1:8053"
       }
 
       # Block scalars and multi-line quoted values are valid YAML but are not
       # parsed by this small listener guard. Fail closed instead of skipping
       # their contents.
-      if (trimmed ~ /^[|>][0-9+-]*$/) {
+      if (unsupported_scalar(trimmed)) {
         unsupported_yaml = 1
         next
       }
       first = substr(trimmed, 1, 1)
       last = substr(trimmed, length(trimmed), 1)
-      if ((first == "\"" || first == single_quote) && last != first) {
-        unsupported_yaml = 1
-        next
-      }
 
       if (first == "[" && last != "]" && trimmed !~ /^\[[^]]+\]:[0-9]+$/) {
         flow_pending = 1
@@ -362,13 +351,7 @@ awk '
       sub(/^[[:space:]]*-[[:space:]]*/, "", value)
       value = strip_yaml_comment(value)
       trimmed = trim_space(value)
-      if (trimmed ~ /^[|>][0-9+-]*$/) {
-        unsupported_yaml = 1
-        next
-      }
-      first = substr(trimmed, 1, 1)
-      last = substr(trimmed, length(trimmed), 1)
-      if ((first == "\"" || first == single_quote) && last != first) {
+      if (unsupported_scalar(trimmed)) {
         unsupported_yaml = 1
         next
       }

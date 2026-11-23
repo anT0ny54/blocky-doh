@@ -820,6 +820,12 @@ func validateDNSMessage(message []byte, response bool) error {
 }
 
 func validContentType(value string) bool {
+	// Exact canonical value is the overwhelmingly common case; accept it without
+	// the parse (which allocates a parameter map). Anything else takes the full
+	// RFC 2045 parse so parameters and case variants keep their existing rules.
+	if value == "application/dns-message" {
+		return true
+	}
 	mediaType, _, err := mime.ParseMediaType(value)
 	return err == nil && strings.EqualFold(mediaType, "application/dns-message")
 }
