@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -693,7 +694,7 @@ func TestGatewayRejectsOtherPaths(t *testing.T) {
 	}
 }
 
-func TestNonCanonicalDoHPathRedirectsWith307(t *testing.T) {
+func TestNonCanonicalDoHPathRedirects(t *testing.T) {
 	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("backend must not be called for a non-canonical path")
 	})
@@ -703,8 +704,11 @@ func TestNonCanonicalDoHPathRedirectsWith307(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://gateway.test"+path, nil)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusTemporaryRedirect {
-			t.Fatalf("GET %s status=%d; want 307", path, rec.Code)
+		// ServeMux redirects a cleaned path before routing. Its status is
+		// 301 Moved Permanently; 307 is accepted as well so the assertion pins
+		// the redirect itself, not one standard-library release's status code.
+		if rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("GET %s status=%d; want a 301 or 307 redirect", path, rec.Code)
 		}
 		if got := rec.Header().Get("Location"); got != "/dns-query" {
 			t.Fatalf("GET %s Location=%q; want /dns-query", path, got)
@@ -1060,6 +1064,25 @@ func TestDoHUpstreamTimeoutReturns504(t *testing.T) {
 	}
 }
 
+// A non-timeout transport error that arrives after the gateway's own 3-second
+// deadline has passed is the deadline's doing, so it must map to 504 on the
+// request path just as it already did on the body-read path.
+func TestDoHRequestFailureAfterGatewayDeadlineReturns504(t *testing.T) {
+	query := testDNSQuery(0x68)
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the custom transport must handle this request")
+	})
+	defer cleanup()
+	s.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, errors.New("connection reset by peer")
+	})}
+	rec := postDoH(s, query, "")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status=%d; want 504 for a failure after the gateway deadline, body=%q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestDoHUpstreamConnectionFailureReturns502(t *testing.T) {
 	query := testDNSQuery(0x65)
 	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1224,7 +1247,11 @@ func TestIdentityIPNormalizesZonesAndIPv4MappedAddresses(t *testing.T) {
 			t.Errorf("identityIP(%q)=%q; want %q", input, got, want)
 		}
 	}
-	for _, input := range []string{"", "not-an-ip", "192.0.2.1:443"} {
+	for _, input := range []string{
+		"", "not-an-ip", "192.0.2.1:443",
+		"[198.51.100.7", "198.51.100.7]", "[[198.51.100.7]]",
+		"[ 198.51.100.7 ]",
+	} {
 		if got := identityIP(input); got != "" {
 			t.Errorf("identityIP(%q)=%q; want empty", input, got)
 		}
@@ -1284,7 +1311,23 @@ func TestParseEnvIntRejectsUnsafeValues(t *testing.T) {
 	}
 }
 
-func TestParseEnvBoolRejectsInvalidValues(t *testing.T) {
+func TestConfiguredTrustSecretPreservesEnvironmentValue(t *testing.T) {
+	for _, secret := range []string{
+		"test-shared-secret",
+		" test-shared-secret ",
+		"\tleading-and-trailing\t",
+		"",
+	} {
+		t.Run(fmt.Sprintf("%q", secret), func(t *testing.T) {
+			t.Setenv("TRUST_SECRET", secret)
+			if got := configuredTrustSecret(); got != secret {
+				t.Fatalf("configuredTrustSecret()=%q; want byte-for-byte value %q", got, secret)
+			}
+		})
+	}
+}
+
+func TestParseEnvBoolFallsBackOnInvalidValues(t *testing.T) {
 	cases := []struct {
 		name  string
 		value string
@@ -1673,6 +1716,21 @@ func TestClientIdentityRequiresValidSignatureWhenSecretIsConfigured(t *testing.T
 	if got, err := s.clientIdentity(validReq); err != nil || got != identity {
 		t.Fatalf("valid signed identity=(%q, %v); want (%s, nil)", got, err, identity)
 	}
+
+	// The shared secret is opaque key material too: leading and trailing
+	// whitespace must be preserved rather than silently trimmed at startup.
+	const spacedSecret = " test-shared-secret "
+	spacedSecretMAC := hmac.New(sha256.New, []byte(spacedSecret))
+	_, _ = spacedSecretMAC.Write([]byte(identity))
+	spacedSecretReq := httptest.NewRequest(http.MethodGet, "http://gateway.test/healthz", nil)
+	spacedSecretReq.RemoteAddr = "192.0.2.10:443"
+	spacedSecretReq.Header.Set(defaultTrustHeader, identity)
+	spacedSecretReq.Header.Set(defaultTrustHeader+"-Sig", hex.EncodeToString(spacedSecretMAC.Sum(nil)))
+	s.trustSecret = spacedSecret
+	if got, err := s.clientIdentity(spacedSecretReq); err != nil || got != identity {
+		t.Fatalf("whitespace-preserving signed identity=(%q, %v); want (%s, nil)", got, err, identity)
+	}
+	s.trustSecret = secret
 
 	// The signature covers the exact header value, including surrounding
 	// whitespace; only after verification is the IP value normalized.
@@ -2218,5 +2276,171 @@ func TestLimiterKeyIPv4FastPathKeepsIdentityText(t *testing.T) {
 	}
 	if got := limiterKey("2001:db8:1234:5678::9", 64); got != "2001:db8:1234:5678::/64" {
 		t.Fatalf("IPv6 limiterKey=%q; want the /64 prefix key", got)
+	}
+}
+
+func TestDoHRejectsShortUpstreamBodyWithLongContentLength(t *testing.T) {
+	query := testDNSQuery(0xA1)
+	response := testDNSResponse(query)
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Header().Set("Content-Length", strconv.Itoa(len(response)+1))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(response)
+	})
+	defer cleanup()
+
+	rec := postDoH(s, query, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d; want 502 for a short upstream body with a longer declared Content-Length", rec.Code)
+	}
+}
+
+type truncatedUnknownLengthBody struct {
+	data []byte
+	done bool
+}
+
+func (b *truncatedUnknownLengthBody) Read(p []byte) (int, error) {
+	if !b.done {
+		b.done = true
+		return copy(p, b.data), nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *truncatedUnknownLengthBody) Close() error { return nil }
+
+func TestDoHRejectsTruncatedUnknownLengthUpstreamBody(t *testing.T) {
+	query := testDNSQuery(0xA2)
+	response := testDNSResponse(query)
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the custom transport must handle this request")
+	})
+	defer cleanup()
+	s.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
+			Body:          &truncatedUnknownLengthBody{data: response},
+			ContentLength: -1,
+			Request:       r,
+		}, nil
+	})}
+
+	rec := postDoH(s, query, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d; want 502 for a truncated unknown-length upstream body", rec.Code)
+	}
+}
+
+func TestDoHRejectsTruncatedChunkedUpstreamHTTPResponse(t *testing.T) {
+	query := testDNSQuery(0xA4)
+	response := testDNSResponse(query)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	upstreamDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			upstreamDone <- fmt.Errorf("accept upstream connection: %w", err)
+			return
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			upstreamDone <- fmt.Errorf("set upstream deadline: %w", err)
+			return
+		}
+
+		reader := bufio.NewReader(conn)
+		var contentLength int64 = -1
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				upstreamDone <- fmt.Errorf("read gateway request headers: %w", err)
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			name, value, found := strings.Cut(line, ":")
+			if found && strings.EqualFold(name, "Content-Length") {
+				contentLength, err = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+				if err != nil {
+					upstreamDone <- fmt.Errorf("parse gateway request Content-Length: %w", err)
+					return
+				}
+			}
+		}
+		if contentLength < 0 {
+			upstreamDone <- errors.New("gateway request did not include Content-Length")
+			return
+		}
+		if _, err := io.CopyN(io.Discard, reader, contentLength); err != nil {
+			upstreamDone <- fmt.Errorf("read gateway request body: %w", err)
+			return
+		}
+
+		// Send one complete DNS-sized chunk but deliberately omit the terminal
+		// zero-length chunk. net/http must report the truncated transfer rather
+		// than treating the valid-looking DNS payload as a clean unknown-length EOF.
+		if _, err := fmt.Fprintf(conn,
+			"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n",
+			len(response)); err != nil {
+			upstreamDone <- fmt.Errorf("write truncated chunked headers: %w", err)
+			return
+		}
+		if _, err := conn.Write(response); err != nil {
+			upstreamDone <- fmt.Errorf("write chunked DNS response: %w", err)
+			return
+		}
+		if _, err := conn.Write([]byte("\r\n")); err != nil {
+			upstreamDone <- fmt.Errorf("finish truncated chunk: %w", err)
+			return
+		}
+		upstreamDone <- nil
+	}()
+
+	s := &server{
+		client:      &http.Client{Transport: &http.Transport{}},
+		backendURL:  "http://" + listener.Addr().String() + "/dns-query",
+		backendAddr: "127.0.0.1:1",
+		limiter:     newLimiter(defaultRate, defaultWindow, 10),
+		concurrent:  make(chan struct{}, defaultMaxConcurrent),
+	}
+	rec := postDoH(s, query, "")
+	if err := <-upstreamDone; err != nil {
+		t.Fatalf("truncated HTTP fixture failed: %v", err)
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d; want 502 for a chunked HTTP response missing its terminal chunk", rec.Code)
+	}
+}
+
+func TestDoHAcceptsCleanEOFForUnknownLengthUpstreamBody(t *testing.T) {
+	query := testDNSQuery(0xA3)
+	response := testDNSResponse(query)
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the custom transport must handle this request")
+	})
+	defer cleanup()
+	s.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
+			Body:          io.NopCloser(bytes.NewReader(response)),
+			ContentLength: -1,
+			Request:       r,
+		}, nil
+	})}
+
+	rec := postDoH(s, query, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), response) {
+		t.Fatalf("status=%d body=%x; want a valid 200 DNS response for a clean unknown-length EOF", rec.Code, rec.Body.Bytes())
 	}
 }

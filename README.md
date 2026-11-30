@@ -4,7 +4,7 @@ Minimal public DNS-over-HTTPS service using:
 
 - Alpine Linux 3.24 runtime
 - Go 1.27.4 build toolchain (the module itself declares Go 1.27)
-- Blocky v0.36.0
+- Blocky v0.37.0
 - HaGeZi DoH upstreams
 - DNS-only Go HTTP gateway for the exact **99 requests / 60 seconds / client IP** rule
 - Public listener on `$PORT` (local default: `8080`)
@@ -24,7 +24,7 @@ Internet / SnapDeploy HTTPS
      |       +-- DNS wire-format validation
      |
      v
- Blocky 0.36.0
+ Blocky 0.37.0
  127.0.0.1:8053
      |
      +-- HTTPS to HaGeZi DoH upstreams
@@ -38,18 +38,18 @@ Client states whose newest accepted request is more than 2 minutes old — or ol
 
 The limiter samples each request timestamp after acquiring the client-state lock, so concurrent requests for one IP are ordered with their window updates. The `Retry-After` delay is calculated from that same timestamp and the oldest in-window timestamp snapshot before the lock is released; later requests cannot change a rejection's delay, and the value is capped at the configured window as a defensive bound. Timestamps remain ordered, so expired entries are skipped with a binary search and the oldest request is available in O(1).
 
-The `/dns-query` path is implemented by `doh-gateway`, which answers `OPTIONS` preflights (`204`) with a fixed CORS policy (`GET`, `POST`, `OPTIONS`; request headers `accept` and `content-type`) and a 10-minute `Access-Control-Max-Age`. Every `/dns-query` response, including gateway-generated errors, carries `Access-Control-Allow-Origin: *`; `Retry-After` is exposed so browser clients can read the rate-limit delay. Credentialed CORS is not enabled. The `OPTIONS` fast path returns before DNS concurrency slots and the DoH rate limiter, so preflights do not consume the 99-request DNS quota. Methods other than `GET`, `POST` and `OPTIONS` receive `405`. Blocky v0.36.0 supports DoH itself, but this project intentionally keeps every Blocky listener on loopback and serves `/dns-query` through the resource-bounded gateway instead. Blocky's loopback HTTP listener also exposes its REST API; the gateway never proxies it, because it only forwards DNS messages to `/dns-query`. The `pprof.enable: false` setting in `config.yml` disables Blocky's `/debug` profiler endpoints at the resolver itself. Neither the REST API nor the profiler is exposed through the public gateway.
+The `/dns-query` path is implemented by `doh-gateway`, which answers `OPTIONS` preflights (`204`) with a fixed CORS policy (`GET`, `POST`, `OPTIONS`; request headers `accept` and `content-type`) and a 10-minute `Access-Control-Max-Age`. Every `/dns-query` response, including gateway-generated errors, carries `Access-Control-Allow-Origin: *`; `Retry-After` is exposed so browser clients can read the rate-limit delay. Credentialed CORS is not enabled. The `OPTIONS` fast path returns before DNS concurrency slots and the DoH rate limiter, so preflights do not consume the 99-request DNS quota. Methods other than `GET`, `POST` and `OPTIONS` receive `405`. Blocky v0.37.0 supports DoH itself, but this project intentionally keeps every Blocky listener on loopback and serves `/dns-query` through the resource-bounded gateway instead. Blocky's loopback HTTP listener also exposes its REST API; the gateway never proxies it, because it only forwards DNS messages to `/dns-query`. The `pprof.enable: false` setting in `config.yml` disables Blocky's `/debug` profiler endpoints at the resolver itself. Neither the REST API nor the profiler is exposed through the public gateway.
 
 ## SnapDeploy deployment
 
 1. Upload/connect this repository with the Dockerfile.
-2. Use the Small container size (512 MB / 0.25 vCPU).
+2. Use the Small container size (512 MB / 0.25 vCPU). For an always-available public resolver, attach Always-On; free containers sleep after about 15 minutes without traffic, and automated clients do not wake them.
 3. Do **not** create a `PORT` environment variable manually; SnapDeploy manages it. The image advertises port `8080`, so SnapDeploy can detect the service port.
 4. No database, Redis, RabbitMQ, or other SnapDeploy add-on is required. Blocky's DNS response cache is in-memory and Blocky is otherwise stateless.
-5. Add your custom domain if the service is intended for public DoH clients. SnapDeploy terminates HTTPS and routes to the container.
+5. Add a custom domain for public DoH clients when needed. SnapDeploy currently makes custom domains available only on Always-On containers; its edge terminates HTTPS and routes to the container. Without a custom domain, the service uses the shared `containers.snapdeploy.app` domain and is subject to that domain’s per-IP rate limit.
 6. Use `/dns-query` as the DoH path.
 
-The Docker build uses a single Go builder stage (the Small tier's two-stage limit leaves exactly one builder plus one runtime stage): it first clones and builds Blocky, then copies in the gateway sources, runs `go vet` and `go test`, and builds the gateway binary. Before the runtime image is assembled, it runs Blocky's own `validate` command against the exact packaged `/out/config.yml`, then runs `sh -n` against the packaged `entrypoint.sh`. Blocky's validator checks its own configuration schema and loading rules; the separate `entrypoint.sh` guard enforces this deployment's fixed loopback listeners and gateway/backend contract again at container startup. These checks are complementary: a config can be valid Blocky YAML but still be incompatible with this gateway's required listener layout. Because the Blocky clone/build precedes the gateway `COPY` instructions, editing gateway sources leaves the cached Blocky layers untouched; only the later layers rebuild. That stage clones the Blocky repository at the pinned `BLOCKY_VERSION` tag (`v0.36.0`, overridable with `--build-arg BLOCKY_VERSION=<tag>`) and builds it with `make build BIN_OUT_DIR=/bin`. The build requires network access to github.com for the clone step, so restricted build environments without outbound HTTPS to GitHub fail there with a `Failed to connect to github.com port 443`-style error.
+The Docker build uses a single Go builder stage (the Small tier's two-stage limit leaves exactly one builder plus one runtime stage): it first clones and builds Blocky, then copies in the gateway sources, runs `go vet` and `go test`, and builds the gateway binary. Before the runtime image is assembled, it runs Blocky's own `validate` command against the exact packaged `/out/config.yml`, then runs `sh -n` against the packaged `entrypoint.sh`. Blocky's validator checks its own configuration schema and loading rules; the separate `entrypoint.sh` guard enforces this deployment's fixed loopback listeners and gateway/backend contract again at container startup. These checks are complementary: a config can be valid Blocky YAML but still be incompatible with this gateway's required listener layout. Because the Blocky clone/build precedes the gateway `COPY` instructions, editing gateway sources leaves the cached Blocky layers untouched; only the later layers rebuild. That stage clones the Blocky repository at the pinned `BLOCKY_VERSION` tag (`v0.37.0`, overridable with `--build-arg BLOCKY_VERSION=<tag>`) and builds it with `make build BIN_OUT_DIR=/bin`. The build requires network access to github.com for the clone step, so restricted build environments without outbound HTTPS to GitHub fail there with a `Failed to connect to github.com port 443`-style error.
 
 Runtime file permissions (`0555` for binaries and `entrypoint.sh`, `0444` for `config.yml`) are set in the builder stage and carried over by `COPY --from`, so the runtime stage has no `chmod` layer that would store a second copy of the Blocky binary.
 
@@ -69,7 +69,7 @@ Example endpoint after a custom domain is attached:
 
 `https://dns.example.com/dns-query`
 
-The `/healthz` endpoint (`GET`/`HEAD`) returns `200` only when a TCP connection to Blocky's loopback listener (`127.0.0.1:8053`) succeeds within 250 ms, otherwise `503`. This lets the container health check catch a failed DNS backend rather than reporting the gateway as ready by itself. It is a connect check only, not a DNS query. `/healthz` is public, so it carries its own coarse per-client-identity budget (`HEALTH_RATE`, default 60 requests per 60-second window, independent of `RATE_LIMIT`; IPv6 clients are grouped by `IPV6_PREFIX`); an over-budget client receives `429` with `Retry-After`. If the health limiter's client table is full and a new identity cannot be admitted, it returns `503` rather than misreporting capacity exhaustion as a per-client rate limit. Methods other than `GET`/`HEAD` receive `405`. Other paths are intentionally rejected with `404`; the one exception is a non-canonical path such as `//dns-query` or `/a/../dns-query`, which Go's `http.ServeMux` answers with a `307 Temporary Redirect` to the cleaned path before routing (covered by `TestNonCanonicalDoHPathRedirectsWith307`).
+The `/healthz` endpoint (`GET`/`HEAD`) returns `200` only when a TCP connection to Blocky's loopback listener (`127.0.0.1:8053`) succeeds within 250 ms, otherwise `503`. This lets the container health check catch a failed DNS backend rather than reporting the gateway as ready by itself. It is a connect check only, not a DNS query. `/healthz` is public, so it carries its own coarse per-client-identity budget (`HEALTH_RATE`, default 60 requests per 60-second window, independent of `RATE_LIMIT`; IPv6 clients are grouped by `IPV6_PREFIX`); an over-budget client receives `429` with `Retry-After`. If the health limiter's client table is full and a new identity cannot be admitted, it returns `503` rather than misreporting capacity exhaustion as a per-client rate limit. Methods other than `GET`/`HEAD` receive `405`. Other paths are intentionally rejected with `404`; the one exception is a non-canonical path such as `//dns-query` or `/a/../dns-query`, which Go's `http.ServeMux` answers with a `301 Moved Permanently` redirect to the cleaned path before routing (covered by `TestNonCanonicalDoHPathRedirects`, which accepts 301 or 307).
 
 ## DoH handling and validation
 
@@ -79,7 +79,7 @@ The gateway accepts RFC-style DoH GET and POST requests on `/dns-query`:
 - GET query strings longer than `dns=` plus the base64url-encoded form of 8,192 bytes (10,923 encoded characters; 10,927 characters including `dns=`) are rejected with `413` before the query string is parsed at all. This single bound also caps the `dns=` value, so no decoded message can exceed 8,192 bytes. `HEAD` and any method other than `GET`/`POST`/`OPTIONS` receives `405`.
 - POST requests require `application/dns-message` and are capped at 8,192 bytes (the gateway's wire-format cap, well under the 65,535-byte DNS maximum). A declared `Content-Length` over the cap is rejected before reading the body; streaming bodies are bounded while being read.
 - Incoming DNS messages are structurally validated before Blocky is called; exactly one DNS question is required and resource records are capped at 743, the maximum uncompressed count that can fit in an 8,192-byte message.
-- Upstream responses must be HTTP `200`, use `application/dns-message` and not declare a body over the size bound (all checked before the body is read, so error bodies are never buffered), fit the same size bound while reading, have valid DNS wire structure, preserve the request transaction ID, opcode and recursion-desired bit, and echo the request's question section (owner name and QTYPE/QCLASS, compression-expanded with label boundaries preserved).
+- Upstream responses must be HTTP `200`, use `application/dns-message` and not declare a body over the size bound (all checked before the body is read, so error bodies are never buffered), fit the same size bound while reading, and match any non-negative declared `Content-Length` exactly. Clean EOF is accepted for unknown-length bodies; malformed or truncated HTTP body framing (including chunked-transfer truncation) is rejected even when the received bytes happen to form a structurally valid DNS message. Responses must also have valid DNS wire structure, preserve the request transaction ID, opcode and recursion-desired bit, and echo the request's question section (owner name and QTYPE/QCLASS, compression-expanded with label boundaries preserved).
 - Backend response headers are capped at 16 KiB, response bodies at 8,192 bytes, and backend redirects are never followed.
 - The gateway never forwards arbitrary upstream response headers to clients.
 
@@ -99,24 +99,26 @@ For `/dns-query`, unsupported methods receive `405`; an `OPTIONS` preflight is a
 | `415` | POST whose `Content-Type` is not `application/dns-message` (parameters such as `charset` are accepted). |
 | `429` | Client exceeded its sliding window (or its `/healthz` budget); `Retry-After` is 1–60 seconds. |
 | `500` | The gateway could not build the backend request. |
-| `502` | An upstream transport failure other than a timeout or client cancellation, or a response that failed any verification check (status, content type, size, wire format, transaction ID, opcode/RD echo, or question echo). |
+| `502` | An upstream failure that is neither a deadline nor a client cancellation (for example, connection refused), or a response that failed any verification check (status, content type, HTTP body framing or declared/body size consistency, wire format, transaction ID, opcode/RD echo, or question echo). |
 | `503` | Concurrency limit reached, the client table is full and the client is new, or a non-loopback trusted proxy presented no valid client identity (strict mode, on either endpoint). Also `/healthz` when Blocky's listener is unavailable or its client table is full for a new identity. |
-| `504` | Backend request exceeded its 3-second deadline, response-header timeout, or response-body read timeout. |
+| `504` | A deadline was reached in the backend exchange: the gateway's 3-second request deadline (including any other failure that surfaces after it has expired), the 2.5-second response-header timeout, or a response-body read timeout. |
 
 All gateway-generated error responses are plain text with `Cache-Control: no-store`. Errors from `/dns-query` carry the same wildcard `Access-Control-Allow-Origin` policy as successful replies, and expose `Retry-After` to browser clients; `/healthz` and unmatched-path errors do not add CORS headers.
 
 ## Important client-IP setting
 
-`TRUST_PROXY=true` is enabled in the production image for the intended SnapDeploy edge deployment. The gateway consults proxy identity headers only when the TCP peer is loopback or belongs to a `TRUSTED_PROXIES` network; headers from every other peer are ignored and the TCP peer address is used, so `TRUST_PROXY` cannot be abused by a client that reaches the gateway from a public address. That guarantee depends on the TCP source address the gateway sees. If the port is published through Docker's userland proxy, or any NAT rewrites the source to a private address such as the bridge gateway (`172.17.0.1`), that peer falls inside the default RFC 1918 trust list and its `X-Forwarded-For` is honored. For a directly published port, run with `TRUST_PROXY=false` (as the local test and `docker-compose.yml` do) or set `TRUSTED_PROXIES` to the real edge addresses. When `TRUST_PROXY=true` and `TRUSTED_PROXIES` is unset, the gateway trusts link-local, IPv6 ULA and the RFC 1918 private ranges — the non-loopback networks a platform load balancer typically connects from. Loopback peers are trusted separately, independent of this CIDR list. Set `TRUSTED_PROXIES` to an explicit comma-separated list of IPs/CIDRs to restrict trust further (bare IPs match exactly; invalid entries are ignored). An explicitly empty list or a list with no valid entries trusts no non-loopback proxy networks; it does not fall back to the broad defaults. When `TRUST_PROXY=false`, no headers are ever trusted. In that mode `TRUST_SECRET` and `TRUSTED_PROXIES` have no effect, and the gateway logs a startup warning if either is set.
+`TRUST_PROXY=true` is enabled in the production image for the intended SnapDeploy edge deployment. The gateway consults proxy identity headers only when the TCP peer is loopback or belongs to a `TRUSTED_PROXIES` network; headers from every other peer are ignored and the TCP peer address is used, so `TRUST_PROXY` cannot be abused by a client that reaches the gateway from a public address. That guarantee depends on the TCP source address the gateway sees. If the port is published through Docker's userland proxy, or any NAT rewrites the source to a private address such as the bridge gateway (`172.17.0.1`), that peer falls inside the default RFC 1918 trust list and its `X-Forwarded-For` is honored. For a directly published port, run with `TRUST_PROXY=false` (as the local test and `docker-compose.yml` do) or set `TRUSTED_PROXIES` to the real edge addresses. When `TRUST_PROXY=true` and `TRUSTED_PROXIES` is unset, the gateway trusts link-local, IPv6 ULA and the RFC 1918 private ranges — the non-loopback networks a platform load balancer typically connects from. Loopback peers are trusted separately, independent of this CIDR list. Set `TRUSTED_PROXIES` to an explicit comma-separated list of IPs/CIDRs to restrict trust further (bare IPs match exactly; invalid entries are ignored). An explicitly empty list or a list with no valid entries trusts no non-loopback proxy networks; it does not fall back to the broad defaults. When `TRUST_PROXY=false`, no headers are ever trusted. In that mode `TRUST_SECRET` and `TRUSTED_PROXIES` have no effect, and the gateway logs a startup warning when `TRUST_SECRET` is non-empty or `TRUSTED_PROXIES` is set (including an explicitly empty value).
+
+Forwarded identity values are parsed as IP literals. One balanced pair of square brackets is accepted for an address; unmatched or nested brackets are ignored rather than stripped into a different value.
 
 On top of peer trust, two mechanisms close the remaining identity gaps:
 
-- **Signed identity (spoofing-proof):** set `TRUST_SECRET` to a shared secret and have the edge send the client IP in the `TRUST_HEADER` header (default `X-Real-Client-IP`) together with a lowercase hex HMAC-SHA256 of the exact header value in `<TRUST_HEADER>-Sig` (default `X-Real-Client-IP-Sig`). The gateway accepts the identity only when the signature verifies, so a client cannot forge an identity even if a header value reaches the gateway un-sanitized. Without `TRUST_SECRET`, the gateway falls back to the conventional headers (`CF-Connecting-IP`, first valid `X-Forwarded-For`, `X-Real-IP`), which the edge must still sanitize. The fallback takes the left-most `X-Forwarded-For` entry, which is only trustworthy when the trusted edge overwrites that header. An edge that *appends* to a client-supplied `X-Forwarded-For` lets each client choose its own identity and so bypass `RATE_LIMIT`; in that case set `TRUST_SECRET`. The rule that trusted-peer headers are ignored from untrusted peers still holds regardless of the edge's behavior.
+- **Signed identity (spoofing-proof):** set `TRUST_SECRET` to a shared secret and have the edge send the client IP in the `TRUST_HEADER` header (default `X-Real-Client-IP`) together with a lowercase hex HMAC-SHA256 of the exact header value in `<TRUST_HEADER>-Sig` (default `X-Real-Client-IP-Sig`). `TRUST_SECRET` is opaque key material and is used exactly as supplied, including any leading or trailing whitespace. The gateway accepts the identity only when the signature verifies, so a client cannot forge an identity even if a header value reaches the gateway un-sanitized. Without `TRUST_SECRET`, the gateway falls back to the conventional headers (`CF-Connecting-IP`, first valid `X-Forwarded-For`, `X-Real-IP`), which the edge must still sanitize. The fallback takes the left-most `X-Forwarded-For` entry, which is only trustworthy when the trusted edge overwrites that header. An edge that *appends* to a client-supplied `X-Forwarded-For` lets each client choose its own identity and so bypass `RATE_LIMIT`; in that case set `TRUST_SECRET`. The rule that trusted-peer headers are ignored from untrusted peers still holds regardless of the edge's behavior.
 - **Strict identity (no silent proxy bucket):** with `TRUST_REQUIRE_IDENTITY=true` (the default), a non-loopback trusted peer that presents no valid identity receives `503` instead of being attributed to the proxy itself. Loopback peers are implicitly trusted and exempt from the strict identity requirement, so the container health check works without identity headers. Set it to `false` only if your platform sometimes forwards requests without any client-identity header.
 
 Rate identity is prefix-based: an actor controlling multiple routed IPv6 prefixes could still obtain multiple windows. That is a threat-model boundary for an anonymous public resolver — the per-prefix sliding window plus the bounded client table are the enforcement mechanism, and a shorter prefix (for example `/48`) can be selected with `IPV6_PREFIX`, at the cost of grouping more users into one identity.
 
-For a direct local/container test without a trusted proxy, set `TRUST_PROXY=false`. Invalid `TRUST_PROXY` values fall back to the safe default (`false`). The Dockerfile's production `ENV` defaults to `true` because SnapDeploy's load balancer is the trusted proxy in that path.
+For a direct local or container test, set `TRUST_PROXY=false`. The Dockerfile's `ENV` defaults to `true` for the SnapDeploy load balancer.
 
 ## Shutdown behavior
 
@@ -124,7 +126,7 @@ On `SIGINT`/`SIGTERM`, the gateway stops accepting new connections and drains in
 
 ## Configuration
 
-Unset, empty, non-numeric, or out-of-range values fall back to the default in the table below, including invalid `TRUST_PROXY` and `TRUST_REQUIRE_IDENTITY` booleans. `PORT` is the exception: a non-empty malformed or out-of-range value makes `entrypoint.sh` refuse to start, while an unset or blank `PORT` selects `8080`.
+Unset, empty, non-numeric, or out-of-range numeric values fall back to the defaults in the table below. Boolean values accept case-insensitive `true`/`false`; invalid or empty booleans fall back to the binary parser defaults (`TRUST_PROXY=false`, `TRUST_REQUIRE_IDENTITY=true`). The Docker image normally supplies `TRUST_PROXY=true` through its `ENV`, but explicitly overriding it with an empty or invalid value falls back to `false` (fail closed). `PORT` is the exception: a non-empty malformed or out-of-range value makes `entrypoint.sh` refuse to start, while an unset or blank `PORT` selects `8080`.
 
 | Variable | Default | Allowed range | Meaning |
 |---|---|---|---|
@@ -136,7 +138,7 @@ Unset, empty, non-numeric, or out-of-range values fall back to the default in th
 | `HEALTH_RATE` | `60` | 1–256 | Per-client-identity request budget for `/healthz` per 60-second window, independent of `RATE_LIMIT`; IPv6 identities use `IPV6_PREFIX` grouping. Excess health requests receive `429`. |
 | `TRUST_PROXY` | `false` in the binary, `true` in the Docker image | `true`/`false` (case-insensitive) | Use `CF-Connecting-IP`, then `X-Forwarded-For`/`X-Real-IP` for client identity, when the TCP peer is loopback or belongs to `TRUSTED_PROXIES`; otherwise the TCP peer address is used. |
 | `TRUSTED_PROXIES` | link-local, ULA and RFC 1918 ranges when `TRUST_PROXY=true` and this variable is unset; otherwise none | comma-separated IPs/CIDRs | Non-loopback networks whose proxy identity headers are honored when `TRUST_PROXY=true`; loopback is trusted separately unless `TRUST_PROXY=false`. Bare IPs match exactly; invalid entries are ignored. An explicitly empty or all-invalid list trusts no non-loopback networks. |
-| `TRUST_SECRET` | unset (disabled) | any non-empty string | Shared secret enabling HMAC-SHA256 verification of the `TRUST_HEADER` client-identity header; without a valid signature the header is ignored. |
+| `TRUST_SECRET` | unset (disabled) | any non-empty string | Shared secret enabling HMAC-SHA256 verification of the `TRUST_HEADER` client-identity header; the exact value is used as the key (whitespace is preserved), and without a valid signature the header is ignored. |
 | `TRUST_HEADER` | `X-Real-Client-IP` | header name | Header carrying the claimed client IP from the trusted edge; the signature arrives in `<name>-Sig`. Used only when `TRUST_SECRET` is set. |
 | `TRUST_REQUIRE_IDENTITY` | `true` | `true`/`false` (case-insensitive) | Reject (`503`) requests from a non-loopback trusted proxy that carry no valid client identity, instead of attributing them to the proxy itself. Loopback peers are always exempt. |
 
@@ -184,17 +186,34 @@ docker build -t blocky-doh .
 docker run --rm -p 8080:8080 -e TRUST_PROXY=false blocky-doh
 ```
 
-To validate the Blocky configuration locally with the same pinned release, run `blocky validate -c config.yml` using a Blocky v0.36.0 binary. The Docker builder runs this command against the packaged config automatically.
+To validate the Blocky configuration locally with the same pinned release, run `blocky validate -c config.yml` using a Blocky v0.37.0 binary. The Docker builder runs this command against the packaged config automatically.
 
 To run the Go and shell checks without Docker, use Go 1.27 or newer (the Docker builder is pinned to Go 1.27.4):
 
 ```sh
 sh -n entrypoint.sh
 go vet ./...
-go test ./...
+go test -count=1 ./...
+# Optional: run the race detector when cgo is available.
+CGO_ENABLED=1 go test -race -count=1 ./...
+# Verify the static gateway build used by the container image.
+CGO_ENABLED=0 go build -trimpath -o doh-gateway .
 ```
 
-Add `-race` to `go test` where cgo is available, and run `shellcheck -s sh entrypoint.sh` as an optional extra check when ShellCheck is installed. The Go suite also executes the `entrypoint.sh` configuration guard against the shipped `config.yml` and 69 configuration and 19 `PORT` fixtures (valid and invalid YAML, including quoted keys, flow and block lists, privileged or TLS listeners, aliases and merge keys, document markers, and `freeBind` typing), so it must run from the project root with `config.yml` and `entrypoint.sh` present. Its other tests cover request decoding and validation, limiter and eviction behavior, upstream failure mapping, concurrency-slot release, trusted-proxy identity rules and health-probe behavior. The Alpine builder runs them with BusyBox `sh` and `awk`, the same utilities the runtime image provides; local runs use the host's `sh` and `awk`. The Docker build also runs `sh -n` on the packaged `entrypoint.sh`.
+For runtime-shell parity, the Go suite can also be run with BusyBox `sh` and `awk` first in `PATH`; the configuration-guard tests invoke both utilities through `PATH`. On Linux with BusyBox installed, run this from the project root to give those two applets priority without replacing the host tools:
+
+```sh
+busybox_bin="$(command -v busybox)"
+busybox_dir="$(mktemp -d)"
+trap 'rm -rf "$busybox_dir"' EXIT
+ln -s "$busybox_bin" "$busybox_dir/sh"
+ln -s "$busybox_bin" "$busybox_dir/awk"
+PATH="$busybox_dir:$PATH" go test -count=1 ./...
+```
+
+This checks the listener guard with the same `sh` and `awk` applets supplied by the Alpine runtime image.
+
+Run `shellcheck -s sh entrypoint.sh` as an optional extra check when ShellCheck is installed. The Go suite also executes the `entrypoint.sh` configuration guard against the shipped `config.yml` and 69 configuration and 19 `PORT` fixtures (valid and invalid YAML, including quoted keys, flow and block lists, privileged or TLS listeners, aliases and merge keys, document markers, and `freeBind` typing), so it must run from the project root with `config.yml` and `entrypoint.sh` present. Its other tests cover request decoding and validation, limiter and eviction behavior, upstream failure mapping, real HTTP chunked-transfer truncation, concurrency-slot release, trusted-proxy identity rules, byte-for-byte `TRUST_SECRET` environment loading and health-probe behavior. The Alpine builder runs them with BusyBox `sh` and `awk`, the same utilities the runtime image provides; local runs use the host's `sh` and `awk`. The Docker build also runs `sh -n` on the packaged `entrypoint.sh`.
 
 `docker-compose.yml` (service `hagezi-doh`, port `8080:8080`, `restart: unless-stopped`) pins `TRUST_PROXY=false` for the same reason: a plain local compose setup has no trusted load balancer in front, so forwarded headers must be ignored.
 
@@ -216,7 +235,7 @@ For a GET request, the `dns` query parameter is unpadded base64url containing th
 
 ## SnapDeploy policy note
 
-This project is a DNS resolver/DoH service, not a general-purpose HTTP/SOCKS proxy, tunnel, VPN panel, or remote shell. SnapDeploy currently documents restrictions on proxies/tunnels and separately documents a shared-domain per-IP request limit; a custom domain is not subject to that shared-domain limit.
+This project is a DNS resolver/DoH service, not a general-purpose HTTP/SOCKS proxy, tunnel, VPN panel, or remote shell. SnapDeploy documents restrictions on proxies/tunnels and a per-IP request limit on its shared `containers.snapdeploy.app` domain. Traffic on a custom domain is outside that shared-domain limit, but custom domains currently require an Always-On container. See the [SnapDeploy scaling and traffic rules](https://snapdeploy.dev/docs/scaling) and [free-tier limits](https://snapdeploy.dev/docs/free-tier) before deployment; platform terms and limits can change.
 
 ## Project files
 

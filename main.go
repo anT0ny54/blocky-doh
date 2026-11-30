@@ -326,6 +326,13 @@ type server struct {
 	probeOK bool
 }
 
+// configuredTrustSecret reads the HMAC key without normalization. Secrets are
+// opaque bytes represented as an environment string, so leading and trailing
+// whitespace are significant and must be preserved.
+func configuredTrustSecret() string {
+	return os.Getenv("TRUST_SECRET")
+}
+
 func parseEnvIntRange(name string, def, lower, upper int) int {
 	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
@@ -442,11 +449,30 @@ func forwardedIdentity(r *http.Request) string {
 	return identityIP(r.Header.Get("X-Real-IP"))
 }
 
+// unbracketIP removes one balanced pair of square brackets from an IP
+// literal. Rejecting an unmatched bracket avoids accepting malformed header
+// values merely because strings.Trim would remove a single edge character.
+func unbracketIP(value string) (string, bool) {
+	open := strings.HasPrefix(value, "[")
+	close := strings.HasSuffix(value, "]")
+	if open != close || (open && len(value) < 2) {
+		return "", false
+	}
+	if open {
+		return value[1 : len(value)-1], true
+	}
+	return value, true
+}
+
 // identityIP normalizes a client-supplied address into a rate-limit identity.
-// Surrounding whitespace and surrounding square brackets are tolerated; the
-// result is "" when the value is not an IP address.
+// Surrounding whitespace and one balanced pair of square brackets are
+// tolerated; the result is "" when the value is not an IP address.
 func identityIP(value string) string {
-	addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(value), "[]"))
+	value, ok := unbracketIP(strings.TrimSpace(value))
+	if !ok {
+		return ""
+	}
+	addr, err := netip.ParseAddr(value)
 	if err != nil {
 		return ""
 	}
@@ -461,7 +487,11 @@ func normalizedPeerIP(r *http.Request) (string, net.IP) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	unbracketed, ok := unbracketIP(host)
+	if !ok {
+		return host, nil
+	}
+	addr, err := netip.ParseAddr(unbracketed)
 	if err != nil {
 		return host, nil
 	}
@@ -561,14 +591,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		// Apply the same IPv6 prefix grouping as DoH so address rotation
 		// within one routed prefix cannot multiply the public health budget.
 		decision, retryAfter := s.healthLimiter.check(limiterKey(ip, s.v6Prefix))
-		switch decision {
-		case limitAllowed:
-		case limitRateLimited:
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
-			writeGatewayError(w, http.StatusTooManyRequests, "rate limit exceeded")
-			return
-		case limitCapacity:
-			writeGatewayError(w, http.StatusServiceUnavailable, "server busy")
+		if !admit(w, decision, retryAfter) {
 			return
 		}
 	}
@@ -589,6 +612,40 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 func writeGatewayError(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Cache-Control", "no-store")
 	http.Error(w, msg, code)
+}
+
+// admit writes the rejection for a limiter decision and reports whether the
+// request may continue. A rate-limited client gets 429 with a Retry-After hint;
+// a full client table gets 503, which carries no per-client delay.
+func admit(w http.ResponseWriter, decision limitResult, retryAfter time.Duration) bool {
+	switch decision {
+	case limitAllowed:
+		return true
+	case limitRateLimited:
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
+		writeGatewayError(w, http.StatusTooManyRequests, "rate limit exceeded")
+	default:
+		writeGatewayError(w, http.StatusServiceUnavailable, "server busy")
+	}
+	return false
+}
+
+// upstreamFailed answers a failed backend exchange. A client that already went
+// away needs no reply. A deadline, whether the transport's timeout or the
+// gateway's own 3-second request deadline, is 504; any other failure is 502.
+// Both the request and the body-read paths use this one rule.
+func (s *server) upstreamFailed(w http.ResponseWriter, r *http.Request, ctx context.Context, err error, stage string) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	status := http.StatusBadGateway
+	if isTimeoutError(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		status = http.StatusGatewayTimeout
+	}
+	if n, ok := s.upstreamLog.allow(time.Now()); ok {
+		log.Printf("upstream DNS %s failed: %v%s", stage, err, suppressedNote(n))
+	}
+	writeGatewayError(w, status, "upstream DNS service unavailable")
 }
 
 func decodeDoHQuery(w http.ResponseWriter, r *http.Request) ([]byte, error) {
@@ -906,17 +963,12 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	// IPv6 clients share one rate window per configured prefix, so rotating
 	// addresses inside a single routed prefix cannot mint additional windows.
 	decision, retryAfter := s.limiter.check(limiterKey(ip, s.v6Prefix))
-	switch decision {
-	case limitAllowed:
-	case limitRateLimited:
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
-		writeGatewayError(w, http.StatusTooManyRequests, "rate limit exceeded")
-		return
-	default:
+	if decision == limitCapacity {
 		if n, ok := s.capacityLog.allow(time.Now()); ok {
 			log.Printf("client limiter at capacity (%d states); rejecting new clients%s", s.limiter.maxClients, suppressedNote(n))
 		}
-		writeGatewayError(w, http.StatusServiceUnavailable, "server busy")
+	}
+	if !admit(w, decision, retryAfter) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -934,17 +986,7 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 		// A client disconnect cancels the request context and needs no response.
 		// An independent cancellation from the transport is still an upstream
 		// failure and must not leave the handler's default status as 200.
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			return
-		}
-		status := http.StatusBadGateway
-		if isTimeoutError(err) {
-			status = http.StatusGatewayTimeout
-		}
-		if n, ok := s.upstreamLog.allow(time.Now()); ok {
-			log.Printf("upstream DNS request failed: %v%s", err, suppressedNote(n))
-		}
-		writeGatewayError(w, status, "upstream DNS service unavailable")
+		s.upstreamFailed(w, r, ctx, err, "request")
 		return
 	}
 	defer resp.Body.Close()
@@ -955,28 +997,33 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The pooled buffer is one byte larger than the cap, so a reply that is too
-	// big is detected by its length. A short read is normal, not an error.
+	// big is detected by its length. CopyN distinguishes a clean early EOF from
+	// a body reader's own framing/read error (for example, a truncated chunked
+	// HTTP response); ReadFull would turn both into ErrUnexpectedEOF.
 	bufp := dnsBufPool.Get().(*[]byte)
 	defer dnsBufPool.Put(bufp)
-	n, err := io.ReadFull(io.LimitReader(resp.Body, int64(len(*bufp))), *bufp)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	buffer := bytes.NewBuffer((*bufp)[:0])
+	n, err := io.CopyN(buffer, resp.Body, int64(len(*bufp)))
+	if errors.Is(err, io.EOF) {
+		// A clean EOF before the cap is the normal end of an unknown-length body.
+		err = nil
+	}
+	if err != nil {
 		// Body reads can time out after the backend has already sent response
 		// headers. Classify those failures by the same deadline/timeout rules
 		// as Client.Do instead of incorrectly reporting them as malformed data.
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			return
-		}
-		status := http.StatusBadGateway
-		if isTimeoutError(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			status = http.StatusGatewayTimeout
-		}
-		if n, ok := s.upstreamLog.allow(time.Now()); ok {
-			log.Printf("upstream DNS response read failed: %v%s", err, suppressedNote(n))
-		}
-		writeGatewayError(w, status, "upstream DNS service unavailable")
+		s.upstreamFailed(w, r, ctx, err, "response read")
 		return
 	}
-	responseBody := (*bufp)[:n]
+	// A known Content-Length is part of the upstream framing contract. A
+	// truncated body can still contain a structurally valid DNS message, so
+	// do not treat io.ErrUnexpectedEOF as a normal short read when the server
+	// explicitly promised more bytes.
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		writeGatewayError(w, http.StatusBadGateway, "invalid upstream DNS response")
+		return
+	}
+	responseBody := buffer.Bytes()
 	if len(responseBody) > maxDNSBody {
 		writeGatewayError(w, http.StatusBadGateway, "invalid upstream DNS response")
 		return
@@ -1042,7 +1089,10 @@ func main() {
 	trustedProxies := configuredTrustedProxies(trustProxy, trustedProxyValue, trustedProxyValueSet)
 	// Optional shared secret enabling HMAC-SHA256 verification of the edge-
 	// supplied client identity header; empty keeps the conventional headers.
-	trustSecret := strings.TrimSpace(os.Getenv("TRUST_SECRET"))
+	// A shared secret is opaque key material: preserve it byte-for-byte.
+	// Trimming it here would make a configured edge secret with leading or
+	// trailing whitespace fail HMAC verification unexpectedly.
+	trustSecret := configuredTrustSecret()
 	trustHeader := strings.TrimSpace(os.Getenv("TRUST_HEADER"))
 	if trustHeader == "" {
 		trustHeader = defaultTrustHeader

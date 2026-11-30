@@ -130,6 +130,16 @@ awk '
     return value == "true" || value == "false"
   }
 
+  # Every field under ports other than the listeners is refused, except one
+  # direct boolean freeBind, which may appear once. PROXY protocol and other
+  # settings change how Blocky accepts connections, so they stay refused.
+  function check_field(name, value) {
+    if (name == "freeBind" && current_indent == ports_indent) free_bind_count++
+    if (name != "freeBind" || current_indent != ports_indent || free_bind_count > 1 || !is_boolean_scalar(value)) {
+      unsupported_yaml = 1
+    }
+  }
+
   {
     line = $0
     # Blocky (YAML) accepts a leading UTF-8 byte-order mark; strip it so the
@@ -321,10 +331,7 @@ awk '
         key_name = substr(rest, 1, key_end - 1)
         value = substr(rest, key_end + 1)
         sub(/^[[:space:]]*:[[:space:]]*/, "", value)
-        if (key_name == "freeBind" && current_indent == ports_indent) free_bind_count++
-        if (key_name != "freeBind" || current_indent != ports_indent || free_bind_count > 1 || !is_boolean_scalar(value)) {
-          unsupported_yaml = 1
-        }
+        check_field(key_name, value)
         listener = ""
         listener_direct = 0
         next
@@ -336,13 +343,7 @@ awk '
       sub(/[[:space:]]*:.*$/, "", key)
       value = line
       sub(/^[[:space:]]+[[:alnum:]_-]+[[:space:]]*:[[:space:]]*/, "", value)
-      # Only a boolean freeBind is accepted as a generic field under ports.
-      # Every other field is refused, including PROXY protocol settings,
-      # because they change how Blocky accepts the connection from this gateway.
-      if (key == "freeBind" && current_indent == ports_indent) free_bind_count++
-      if (key != "freeBind" || current_indent != ports_indent || free_bind_count > 1 || !is_boolean_scalar(value)) {
-        unsupported_yaml = 1
-      }
+      check_field(key, value)
       listener = ""
       listener_direct = 0
       next
@@ -510,5 +511,8 @@ while :; do
   sleep 1 &
   SLEEP_PID=$!
   wait "$SLEEP_PID" 2>/dev/null || :
+  # The completed child has been reaped; do not let shutdown signal a stale
+  # PID that the operating system may later reuse for an unrelated process.
+  SLEEP_PID=0
 done
 exit "$status"
