@@ -33,7 +33,7 @@ jobs:
           printf 'Last kept alive on: %s\n' "$timestamp" \
             > keep-alive.txt
 
-      - name: Commit and push if changed
+      - name: Commit and push keep-alive update
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -42,11 +42,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add -- keep-alive.txt
-
-          if git diff --cached --quiet -- keep-alive.txt; then
-            echo "No changes to commit"
-            exit 0
-          fi
 
           git commit \
             -m "chore: update repository keep-alive [skip ci]"
