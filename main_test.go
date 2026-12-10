@@ -1311,22 +1311,6 @@ func TestParseEnvIntRejectsUnsafeValues(t *testing.T) {
 	}
 }
 
-func TestConfiguredTrustSecretPreservesEnvironmentValue(t *testing.T) {
-	for _, secret := range []string{
-		"test-shared-secret",
-		" test-shared-secret ",
-		"\tleading-and-trailing\t",
-		"",
-	} {
-		t.Run(fmt.Sprintf("%q", secret), func(t *testing.T) {
-			t.Setenv("TRUST_SECRET", secret)
-			if got := configuredTrustSecret(); got != secret {
-				t.Fatalf("configuredTrustSecret()=%q; want byte-for-byte value %q", got, secret)
-			}
-		})
-	}
-}
-
 func TestParseEnvBoolFallsBackOnInvalidValues(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -2239,6 +2223,7 @@ func TestEntrypointPublicPortGuard(t *testing.T) {
 		{name: "leading colon", port: ":8080"},
 		{name: "leading and trailing whitespace", port: " 8080 "},
 		{name: "leading zeroes", port: "01024"},
+		{name: "long leading-zero prefix", port: "000000000000000000000000000000001024"},
 		{name: "maximum TCP port", port: "65535"},
 		{name: "port zero would select ephemeral listener", port: "0", wantReject: true},
 		{name: "zero with leading zeroes", port: "000", wantReject: true},
@@ -2261,6 +2246,70 @@ func TestEntrypointPublicPortGuard(t *testing.T) {
 			}
 			if !tc.wantReject && err != nil {
 				t.Fatalf("PORT=%q was rejected: %v", tc.port, err)
+			}
+		})
+	}
+}
+
+func TestEntrypointSupervisorKeepsFirstChildExitStatus(t *testing.T) {
+	script, err := os.ReadFile("entrypoint.sh")
+	if err != nil {
+		t.Fatalf("read entrypoint.sh: %v", err)
+	}
+	const startMarker = "run_supervised() {"
+	const endMarker = "\n}\n\n# Send TERM to one supervised process"
+	start := strings.Index(string(script), startMarker)
+	if start < 0 {
+		t.Fatal("entrypoint.sh is missing run_supervised")
+	}
+	endRelative := strings.Index(string(script[start:]), endMarker)
+	if endRelative < 0 {
+		t.Fatal("entrypoint.sh run_supervised boundary changed")
+	}
+	supervisor := string(script[start : start+endRelative+2])
+
+	// Both children finish before the parent could observe its next one-second
+	// poll. The faster child must win regardless of which service was launched
+	// first; this catches the old fixed Blocky-before-gateway status check.
+	cases := []struct {
+		name          string
+		firstCommand  string
+		secondCommand string
+		wantStatus    string
+	}{
+		{
+			name:          "gateway exits first",
+			firstCommand:  "sleep 0.20; exit 23",
+			secondCommand: "sleep 0.02; exit 17",
+			wantStatus:    "17",
+		},
+		{
+			name:          "blocky exits first",
+			firstCommand:  "sleep 0.02; exit 23",
+			secondCommand: "sleep 0.20; exit 17",
+			wantStatus:    "23",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statusPath := filepath.Join(t.TempDir(), "first-exit")
+			shellQuote := func(value string) string {
+				return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+			}
+			scriptBody := "#!/bin/sh\nset -eu\nFIRST_EXIT_STATUS=" + shellQuote(statusPath) + "\n" + supervisor + "\n" +
+				"run_supervised sh -c " + shellQuote(tc.firstCommand) + " &\nfirst_pid=$!\n" +
+				"run_supervised sh -c " + shellQuote(tc.secondCommand) + " &\nsecond_pid=$!\n" +
+				"sleep 0.35\n" +
+				"got=$(cat \"$FIRST_EXIT_STATUS\")\n" +
+				"if [ \"$got\" != " + shellQuote(tc.wantStatus) + " ]; then printf 'first status=%s, want %s\\n' \"$got\" " + shellQuote(tc.wantStatus) + " >&2; exit 1; fi\n" +
+				"wait \"$first_pid\" 2>/dev/null || :\nwait \"$second_pid\" 2>/dev/null || :\n"
+			scriptPath := filepath.Join(t.TempDir(), "supervisor-test.sh")
+			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil {
+				t.Fatalf("write supervisor test: %v", err)
+			}
+			output, err := exec.Command("sh", scriptPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("supervisor regression failed: %v: %s", err, strings.TrimSpace(string(output)))
 			}
 		})
 	}

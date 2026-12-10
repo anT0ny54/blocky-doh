@@ -75,6 +75,8 @@ const (
 	// defaultTrustHeader carries the HMAC-signed client identity from the
 	// trusted edge when TRUST_SECRET is configured.
 	defaultTrustHeader = "X-Real-Client-IP"
+	// gatewayVersion identifies this release in the startup log line.
+	gatewayVersion = "1.0.0"
 )
 
 type limitResult int
@@ -326,13 +328,6 @@ type server struct {
 	probeOK bool
 }
 
-// configuredTrustSecret reads the HMAC key without normalization. Secrets are
-// opaque bytes represented as an environment string, so leading and trailing
-// whitespace are significant and must be preserved.
-func configuredTrustSecret() string {
-	return os.Getenv("TRUST_SECRET")
-}
-
 func parseEnvIntRange(name string, def, lower, upper int) int {
 	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
@@ -431,8 +426,9 @@ func (s *server) peerTrusted(ip net.IP) bool {
 // X-Real-IP), returning "" when none carries a valid address.
 func forwardedIdentity(r *http.Request) string {
 	// Prefer the header that trusted edges use to carry the original client
-	// address. X-Forwarded-For is then interpreted using its conventional
-	// left-most client address rather than the proxy's right-most address.
+	// address. X-Forwarded-For is then read left to right and the first valid
+	// address is used, which is the conventional client position rather than
+	// the proxy's right-most address.
 	if ip := identityIP(r.Header.Get("CF-Connecting-IP")); ip != "" {
 		return ip
 	}
@@ -464,19 +460,31 @@ func unbracketIP(value string) (string, bool) {
 	return value, true
 }
 
+// parseIPLiteral parses an IP literal, which may carry one balanced pair of
+// square brackets, and returns its canonical form: any zone is removed and an
+// IPv4-mapped IPv6 address is unmapped. It reports false for anything that is
+// not an IP address.
+func parseIPLiteral(value string) (netip.Addr, bool) {
+	unbracketed, ok := unbracketIP(value)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(unbracketed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
 // identityIP normalizes a client-supplied address into a rate-limit identity.
 // Surrounding whitespace and one balanced pair of square brackets are
 // tolerated; the result is "" when the value is not an IP address.
 func identityIP(value string) string {
-	value, ok := unbracketIP(strings.TrimSpace(value))
+	addr, ok := parseIPLiteral(strings.TrimSpace(value))
 	if !ok {
 		return ""
 	}
-	addr, err := netip.ParseAddr(value)
-	if err != nil {
-		return ""
-	}
-	return addr.WithZone("").Unmap().String()
+	return addr.String()
 }
 
 // normalizedPeerIP returns the normalized TCP peer address and its parsed IP
@@ -487,15 +495,10 @@ func normalizedPeerIP(r *http.Request) (string, net.IP) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	unbracketed, ok := unbracketIP(host)
+	addr, ok := parseIPLiteral(host)
 	if !ok {
 		return host, nil
 	}
-	addr, err := netip.ParseAddr(unbracketed)
-	if err != nil {
-		return host, nil
-	}
-	addr = addr.WithZone("").Unmap()
 	return addr.String(), net.IP(addr.AsSlice())
 }
 
@@ -889,10 +892,10 @@ func validContentType(value string) bool {
 	return err == nil && strings.EqualFold(mediaType, "application/dns-message")
 }
 
+// isTimeoutError reports whether err is a timeout. context.DeadlineExceeded
+// implements net.Error with Timeout() == true, so one errors.As check covers
+// both the context deadline and the transport's own timeout errors.
 func isTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
@@ -997,16 +1000,25 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The pooled buffer is one byte larger than the cap, so a reply that is too
-	// big is detected by its length. CopyN distinguishes a clean early EOF from
-	// a body reader's own framing/read error (for example, a truncated chunked
-	// HTTP response); ReadFull would turn both into ErrUnexpectedEOF.
+	// big fills it and is detected by its length. A clean io.EOF ends the read
+	// (the normal end of an unknown-length body). Any other read error, such as
+	// a truncated chunked HTTP response or a body deadline, is passed on
+	// unchanged so it is classified like any other transport failure.
 	bufp := dnsBufPool.Get().(*[]byte)
 	defer dnsBufPool.Put(bufp)
-	buffer := bytes.NewBuffer((*bufp)[:0])
-	n, err := io.CopyN(buffer, resp.Body, int64(len(*bufp)))
-	if errors.Is(err, io.EOF) {
-		// A clean EOF before the cap is the normal end of an unknown-length body.
-		err = nil
+	buf := *bufp
+	n := 0
+	for n < len(buf) {
+		var m int
+		m, err = resp.Body.Read(buf[n:])
+		n += m
+		if errors.Is(err, io.EOF) {
+			err = nil
+			break
+		}
+		if err != nil {
+			break
+		}
 	}
 	if err != nil {
 		// Body reads can time out after the backend has already sent response
@@ -1019,11 +1031,11 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	// truncated body can still contain a structurally valid DNS message, so
 	// do not treat io.ErrUnexpectedEOF as a normal short read when the server
 	// explicitly promised more bytes.
-	if resp.ContentLength >= 0 && n != resp.ContentLength {
+	if resp.ContentLength >= 0 && int64(n) != resp.ContentLength {
 		writeGatewayError(w, http.StatusBadGateway, "invalid upstream DNS response")
 		return
 	}
-	responseBody := buffer.Bytes()
+	responseBody := buf[:n]
 	if len(responseBody) > maxDNSBody {
 		writeGatewayError(w, http.StatusBadGateway, "invalid upstream DNS response")
 		return
@@ -1092,7 +1104,7 @@ func main() {
 	// A shared secret is opaque key material: preserve it byte-for-byte.
 	// Trimming it here would make a configured edge secret with leading or
 	// trailing whitespace fail HMAC verification unexpectedly.
-	trustSecret := configuredTrustSecret()
+	trustSecret := os.Getenv("TRUST_SECRET")
 	trustHeader := strings.TrimSpace(os.Getenv("TRUST_HEADER"))
 	if trustHeader == "" {
 		trustHeader = defaultTrustHeader
@@ -1148,7 +1160,7 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}
-	log.Printf("DoH gateway listening on %s; rate=%d requests/%.0fs sliding window; maxClients=%d; maxConcurrent=%d; trustProxy=%t; ipv6Prefix=/%d; healthRate=%d; trustedProxies=%d; trustSecret=%t; requireIdentity=%t", port, rate, defaultWindow.Seconds(), maxClients, maxConcurrent, trustProxy, v6Prefix, healthRate, len(trustedProxies), trustSecret != "", requireIdent)
+	log.Printf("DoH gateway %s starting on %s; rate=%d requests/%.0fs sliding window; maxClients=%d; maxConcurrent=%d; trustProxy=%t; ipv6Prefix=/%d; healthRate=%d; trustedProxies=%d; trustSecret=%t; requireIdentity=%t", gatewayVersion, port, rate, defaultWindow.Seconds(), maxClients, maxConcurrent, trustProxy, v6Prefix, healthRate, len(trustedProxies), trustSecret != "", requireIdent)
 	serveErr := make(chan error, 1)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

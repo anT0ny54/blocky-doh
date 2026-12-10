@@ -15,8 +15,11 @@ SHUTDOWN_DONE=0
 # HTTPS listeners and PROXY protocol are incompatible with this gateway.
 # YAML aliases, merges, tags, block scalars, and multiline quoted values are
 # refused because this small parser cannot safely resolve them.
+# The guard runs awk under LC_ALL=C. It compares bytes (the UTF-8 byte-order
+# mark is built with sprintf "%c"), and a UTF-8 locale in gawk would emit
+# multi-byte characters for those values and miss the mark.
 BLOCKY_CONFIG=/etc/blocky/config.yml
-awk '
+LC_ALL=C awk '
   BEGIN { single_quote = sprintf("%c", 39) }
 
   function trim_space(value) {
@@ -109,10 +112,8 @@ awk '
       item = trim_space(unquote(trim_space(values[i])))
       # This small parser intentionally refuses aliases, anchors, tags, null
       # values and YAML merge keys rather than guessing at effective values.
-      if (item ~ /^[&*!]/ || item ~ /(^|[[:space:]])[&*!][[:alnum:]_-]+/) {
-        unsupported_yaml = 1
-      }
-      if (item == "null" || item == "Null" || item == "NULL" || item == "~") {
+      if (item ~ /^[&*!]/ || item ~ /(^|[[:space:]])[&*!][[:alnum:]_-]+/ ||
+          item == "null" || item == "Null" || item == "NULL" || item == "~") {
         unsupported_yaml = 1
       }
       if (item != "") {
@@ -392,9 +393,14 @@ awk '
 # The public listener must use a fixed, unprivileged TCP port. Port zero and
 # a bare ':' are accepted by Go as requests for an ephemeral port, but the
 # platform health check probes the configured port and would never reach it.
+# One message for every rejected PORT value, shared by all checks below.
+reject_public_port() {
+  printf 'entrypoint: refusing to start: PORT must be one TCP port from 1024 through 65535 (blank selects 8080)\n' >&2
+  exit 1
+}
+
 validate_public_port() {
-  raw_port=${PORT:-}
-  port_value=$raw_port
+  port_value=${PORT:-}
   # Match strings.TrimSpace in main.go for leading/trailing shell whitespace.
   port_value=${port_value#"${port_value%%[![:space:]]*}"}
   port_value=${port_value%"${port_value##*[![:space:]]}"}
@@ -404,20 +410,21 @@ validate_public_port() {
   esac
   case $port_value in
     ''|*[!0-9]*)
-      printf 'entrypoint: refusing to start: PORT must be one TCP port from 1024 through 65535 (blank selects 8080)\n' >&2
-      exit 1
+      reject_public_port
       ;;
   esac
-  while :; do
-    case $port_value in
-      0?*) port_value=${port_value#0} ;;
-      *) break ;;
-    esac
-  done
+  # Remove the leading-zero prefix in one expansion instead of copying the
+  # remaining string once per zero (which is quadratic for long PORT values).
+  case $port_value in
+    *[!0]*)
+      zero_prefix=${port_value%%[!0]*}
+      port_value=${port_value#"$zero_prefix"}
+      ;;
+    *) port_value= ;;
+  esac
   if [ -z "$port_value" ] || [ "${#port_value}" -gt 5 ] ||
       [ "$port_value" -lt 1024 ] || [ "$port_value" -gt 65535 ]; then
-    printf 'entrypoint: refusing to start: PORT must be one TCP port from 1024 through 65535 (blank selects 8080)\n' >&2
-    exit 1
+    reject_public_port
   fi
 }
 validate_public_port
@@ -431,12 +438,9 @@ validate_public_port
 # privileged-port configuration does not leave a stale directory in /tmp.
 STATUS_ROOT="${TMPDIR:-/tmp}"
 STATUS_DIR=$(umask 077; mktemp -d "$STATUS_ROOT/doh-gateway-status.XXXXXX")
-BLOCKY_STATUS="$STATUS_DIR/blocky"
-GATEWAY_STATUS="$STATUS_DIR/gateway"
+FIRST_EXIT_STATUS="$STATUS_DIR/first-exit"
 
 run_supervised() {
-  status_file=$1
-  shift
   child_pid=0
   forward_term() {
     trap '' INT TERM
@@ -451,7 +455,10 @@ run_supervised() {
   child_pid=$!
   status=0
   wait "$child_pid" || status=$?
-  printf '%s\n' "$status" > "$status_file"
+  # Noclobber makes creation exclusive: whichever supervisor records a
+  # completed child first publishes the status, even if both exit between
+  # parent polls. The private directory prevents an outside writer racing it.
+  ( set -C; printf '%s\n' "$status" > "$FIRST_EXIT_STATUS" ) 2>/dev/null || :
   exit "$status"
 }
 
@@ -490,18 +497,14 @@ on_signal() {
 trap on_signal INT TERM
 trap shutdown EXIT
 
-run_supervised "$BLOCKY_STATUS" /blocky --config "$BLOCKY_CONFIG" &
+run_supervised /blocky --config "$BLOCKY_CONFIG" &
 BLOCKY_PID=$!
-run_supervised "$GATEWAY_STATUS" /doh-gateway &
+run_supervised /doh-gateway &
 GATEWAY_PID=$!
 
 while :; do
-  if [ -s "$BLOCKY_STATUS" ]; then
-    status=$(cat "$BLOCKY_STATUS")
-    break
-  fi
-  if [ -s "$GATEWAY_STATUS" ]; then
-    status=$(cat "$GATEWAY_STATUS")
+  if [ -s "$FIRST_EXIT_STATUS" ]; then
+    status=$(cat "$FIRST_EXIT_STATUS")
     break
   fi
   # Wait on a background sleep instead of running it in the foreground: the

@@ -1,7 +1,8 @@
 # Single builder stage to stay within the Small container 2-stage limit.
-FROM golang:1.27.4-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 RUN apk add --no-cache \
+        coreutils \
         git \
         make
 
@@ -11,7 +12,7 @@ ENV CGO_ENABLED=0 \
     GO_BUILD_FLAGS="-tags static -v"
 
 # Pinned Blocky release; override with --build-arg BLOCKY_VERSION=<tag>.
-ARG BLOCKY_VERSION=v0.37.0
+ARG BLOCKY_VERSION=v0.38.0
 
 # ------------------------------------------------------------
 # Build Blocky
@@ -55,7 +56,7 @@ RUN /bin/blocky validate -c /out/config.yml && \
 # ------------------------------------------------------------
 # Runtime
 # ------------------------------------------------------------
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates && \
     addgroup -S app && \

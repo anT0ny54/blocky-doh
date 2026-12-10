@@ -1,10 +1,12 @@
 # Blocky + DoH gateway for SnapDeploy
 
+**Version 1.0.0** — release notes in [`CHANGELOG.md`](CHANGELOG.md). The gateway reports this version in its startup log line.
+
 Minimal public DNS-over-HTTPS service using:
 
-- Alpine Linux 3.24 runtime
-- Go 1.27.4 build toolchain (the module itself declares Go 1.27)
-- Blocky v0.37.0
+- Alpine Linux 3.25 runtime
+- Go 1.27.5 build toolchain (the module itself declares Go 1.27)
+- Blocky v0.38.0
 - HaGeZi DoH upstreams
 - DNS-only Go HTTP gateway for the exact **99 requests / 60 seconds / client IP** rule
 - Public listener on `$PORT` (local default: `8080`)
@@ -24,7 +26,7 @@ Internet / SnapDeploy HTTPS
      |       +-- DNS wire-format validation
      |
      v
- Blocky 0.37.0
+ Blocky 0.38.0
  127.0.0.1:8053
      |
      +-- HTTPS to HaGeZi DoH upstreams
@@ -38,7 +40,7 @@ Client states whose newest accepted request is more than 2 minutes old — or ol
 
 The limiter samples each request timestamp after acquiring the client-state lock, so concurrent requests for one IP are ordered with their window updates. The `Retry-After` delay is calculated from that same timestamp and the oldest in-window timestamp snapshot before the lock is released; later requests cannot change a rejection's delay, and the value is capped at the configured window as a defensive bound. Timestamps remain ordered, so expired entries are skipped with a binary search and the oldest request is available in O(1).
 
-The `/dns-query` path is implemented by `doh-gateway`, which answers `OPTIONS` preflights (`204`) with a fixed CORS policy (`GET`, `POST`, `OPTIONS`; request headers `accept` and `content-type`) and a 10-minute `Access-Control-Max-Age`. Every `/dns-query` response, including gateway-generated errors, carries `Access-Control-Allow-Origin: *`; `Retry-After` is exposed so browser clients can read the rate-limit delay. Credentialed CORS is not enabled. The `OPTIONS` fast path returns before DNS concurrency slots and the DoH rate limiter, so preflights do not consume the 99-request DNS quota. Methods other than `GET`, `POST` and `OPTIONS` receive `405`. Blocky v0.37.0 supports DoH itself, but this project intentionally keeps every Blocky listener on loopback and serves `/dns-query` through the resource-bounded gateway instead. Blocky's loopback HTTP listener also exposes its REST API; the gateway never proxies it, because it only forwards DNS messages to `/dns-query`. The `pprof.enable: false` setting in `config.yml` disables Blocky's `/debug` profiler endpoints at the resolver itself. Neither the REST API nor the profiler is exposed through the public gateway.
+The `/dns-query` path is implemented by `doh-gateway`, which answers `OPTIONS` preflights (`204`) with a fixed CORS policy (`GET`, `POST`, `OPTIONS`; request headers `accept` and `content-type`) and a 10-minute `Access-Control-Max-Age`. Every `/dns-query` response, including gateway-generated errors, carries `Access-Control-Allow-Origin: *`; `Retry-After` is exposed so browser clients can read the rate-limit delay. Credentialed CORS is not enabled. The `OPTIONS` fast path returns before DNS concurrency slots and the DoH rate limiter, so preflights do not consume the 99-request DNS quota. Methods other than `GET`, `POST` and `OPTIONS` receive `405`. Blocky v0.38.0 supports DoH itself, but this project intentionally keeps every Blocky listener on loopback and serves `/dns-query` through the resource-bounded gateway instead. Blocky's loopback HTTP listener also exposes its REST API; the gateway never proxies it, because it only forwards DNS messages to `/dns-query`. The `pprof.enable: false` setting in `config.yml` disables Blocky's `/debug` profiler endpoints at the resolver itself. Neither the REST API nor the profiler is exposed through the public gateway.
 
 ## SnapDeploy deployment
 
@@ -49,7 +51,7 @@ The `/dns-query` path is implemented by `doh-gateway`, which answers `OPTIONS` p
 5. Add a custom domain for public DoH clients when needed. SnapDeploy currently makes custom domains available only on Always-On containers; its edge terminates HTTPS and routes to the container. Without a custom domain, the service uses the shared `containers.snapdeploy.app` domain and is subject to that domain’s per-IP rate limit.
 6. Use `/dns-query` as the DoH path.
 
-The Docker build uses a single Go builder stage (the Small tier's two-stage limit leaves exactly one builder plus one runtime stage): it first clones and builds Blocky, then copies in the gateway sources, runs `go vet` and `go test`, and builds the gateway binary. Before the runtime image is assembled, it runs Blocky's own `validate` command against the exact packaged `/out/config.yml`, then runs `sh -n` against the packaged `entrypoint.sh`. Blocky's validator checks its own configuration schema and loading rules; the separate `entrypoint.sh` guard enforces this deployment's fixed loopback listeners and gateway/backend contract again at container startup. These checks are complementary: a config can be valid Blocky YAML but still be incompatible with this gateway's required listener layout. Because the Blocky clone/build precedes the gateway `COPY` instructions, editing gateway sources leaves the cached Blocky layers untouched; only the later layers rebuild. That stage clones the Blocky repository at the pinned `BLOCKY_VERSION` tag (`v0.37.0`, overridable with `--build-arg BLOCKY_VERSION=<tag>`) and builds it with `make build BIN_OUT_DIR=/bin`. The build requires network access to github.com for the clone step, so restricted build environments without outbound HTTPS to GitHub fail there with a `Failed to connect to github.com port 443`-style error.
+The Docker build uses a single Go builder stage (the Small tier's two-stage limit leaves exactly one builder plus one runtime stage): it installs `coreutils`, `git` and `make`, then clones and builds Blocky. `coreutils` supplies GNU `date`, which the pinned Blocky Makefile needs for `date --iso-8601=seconds` and its `date -d` linker timestamp; Alpine's BusyBox `date` does not support the GNU long option. The builder then copies in the gateway sources, runs `go vet` and `go test`, and builds the gateway binary. Before the runtime image is assembled, it runs Blocky's own `validate` command against the exact packaged `/out/config.yml`, then runs `sh -n` against the packaged `entrypoint.sh`. Blocky's validator checks its own configuration schema and loading rules; the separate `entrypoint.sh` guard enforces this deployment's fixed loopback listeners and gateway/backend contract again at container startup. These checks are complementary: a config can be valid Blocky YAML but still be incompatible with this gateway's required listener layout. Because the Blocky clone/build precedes the gateway `COPY` instructions, editing gateway sources leaves the cached Blocky layers untouched; only the later layers rebuild. That stage clones the Blocky repository at the pinned `BLOCKY_VERSION` tag (`v0.38.0`, overridable with `--build-arg BLOCKY_VERSION=<tag>`) and builds it with `make build BIN_OUT_DIR=/bin`. The build requires network access to github.com for the clone step, so restricted build environments without outbound HTTPS to GitHub fail there with a `Failed to connect to github.com port 443`-style error.
 
 Runtime file permissions (`0555` for binaries and `entrypoint.sh`, `0444` for `config.yml`) are set in the builder stage and carried over by `COPY --from`, so the runtime stage has no `chmod` layer that would store a second copy of the Blocky binary.
 
@@ -60,8 +62,10 @@ The runtime application payload is limited to the gateway binary, the Blocky bin
 - `ports.dns` must be exactly one scalar `127.0.0.1:5353`. Blocky defaults this listener to privileged port `53`, so omission, an empty value, a wildcard bind, or a list is rejected.
 - `ports.http` must be exactly one scalar `127.0.0.1:8053`, matching the gateway's fixed backend address. Nested, duplicate, missing, list-valued, malformed, or mismatched settings fail closed.
 - Any `ports.tls` or `ports.https` setting is rejected, including disabled or empty placeholders; the gateway provides the only public HTTP listener. `ports.dohPath` may be omitted (Blocky's default is `/dns-query`) or set explicitly to `/dns-query`. `ports.proxyProtocol` and unknown `ports` keys are rejected because the gateway does not send a PROXY protocol preamble and the guard cannot safely validate unknown listener settings. `ports.freeBind` remains available as a direct `true`/`false` boolean scalar.
-- The small YAML guard recognizes plain and quoted top-level `ports` and listener keys, scalar/flow-list/block-list syntax, and trailing comments so it can fail closed on hidden or conflicting listener settings. Both required listeners must resolve to exactly one scalar value; appended list items and malformed scalar continuations are rejected. The optional `freeBind` setting is accepted only as a direct, unquoted lowercase `true` or `false` boolean; quoted values are YAML strings and are rejected. This deliberately follows Blocky's typed boolean field rather than treating a quoted string as an equivalent value. At the top level it also rejects explicit, tagged, anchored, aliased, escaped double-quoted key forms, and YAML merge keys, because those can introduce alternate or duplicate mappings that this line-oriented guard cannot safely resolve without applying YAML merge rules. A leading UTF-8 byte-order mark and CRLF line endings are accepted, matching Blocky's YAML parser; tab indentation inside the `ports` block is rejected because YAML does not allow it. Anywhere in the file it rejects YAML document markers (`---`/`...`) and directives (`%YAML`/`%TAG`). Within the listener configuration it also rejects aliases, merge keys, tags, block scalars, multiline quoted listener values, inline `ports` mappings, duplicate `ports` mappings, duplicate listener keys, duplicate `freeBind` keys, a `freeBind` value that is not a boolean scalar, and unsupported syntax rather than guessing at Blocky's merged effective configuration. Blocky can merge document-separated mappings, so the guard requires one uncomplicated YAML document that it can validate completely.
-- `PORT` must be one fixed numeric TCP port from `1024` through `65535` (an optional leading `:` and surrounding whitespace are accepted). An unset or whitespace-only `PORT` selects `8080`; port `0`, a bare `:`, privileged ports, out-of-range numbers, and malformed values are rejected. This avoids binding an ephemeral port that the container health check cannot discover.
+- The small YAML guard recognizes plain and quoted top-level `ports` and listener keys, scalar/flow-list/block-list syntax, and trailing comments so it can fail closed on hidden or conflicting listener settings. Both required listeners must resolve to exactly one scalar value; appended list items and malformed scalar continuations are rejected. The optional `freeBind` setting is accepted only as a direct, unquoted lowercase `true` or `false` boolean; quoted values are YAML strings and are rejected. This deliberately follows Blocky's typed boolean field rather than treating a quoted string as an equivalent value. At the top level it also rejects explicit, tagged, anchored, aliased, escaped double-quoted key forms, and YAML merge keys, because those can introduce alternate or duplicate mappings that this line-oriented guard cannot safely resolve without applying YAML merge rules. A leading UTF-8 byte-order mark and CRLF line endings are accepted, matching Blocky's YAML parser; a file whose only line breaks are bare CR characters (no LF) is refused, because the line-oriented guard reads it as a single line and fails closed rather than validating it; tab indentation inside the `ports` block is rejected because YAML does not allow it. Anywhere in the file it rejects YAML document markers (`---`/`...`) and directives (`%YAML`/`%TAG`). Within the listener configuration it also rejects aliases, merge keys, tags, block scalars, multiline quoted listener values, inline `ports` mappings, duplicate `ports` mappings, duplicate listener keys, duplicate `freeBind` keys, a `freeBind` value that is not a boolean scalar, and unsupported syntax rather than guessing at Blocky's merged effective configuration. Blocky can merge document-separated mappings, so the guard requires one uncomplicated YAML document that it can validate completely.
+- `PORT` must be one fixed numeric TCP port from `1024` through `65535` (an optional leading `:` and surrounding whitespace are accepted). Leading zeroes are accepted before a non-zero digit and do not change the decimal port (even with a long zero prefix); the prefix is removed in one shell expansion. A value made only of zeroes is still port `0` and is rejected. An unset or whitespace-only `PORT` selects `8080`; a bare `:`, privileged ports, out-of-range numbers, and malformed values are rejected. This avoids binding an ephemeral port that the container health check cannot discover.
+
+The guard's awk runs under `LC_ALL=C`, so its byte-level checks (including the UTF-8 byte-order-mark match) behave the same whatever locale the host uses. A UTF-8 locale in gawk would make `sprintf("%c", ...)` emit multi-byte characters, so a BOM-prefixed configuration would be wrongly rejected.
 
 The image health check (every 30 s, 3 s timeout, 5 s start period, 3 retries) requests `/healthz` on `$PORT` (default `8080`).
 
@@ -113,7 +117,7 @@ Forwarded identity values are parsed as IP literals. One balanced pair of square
 
 On top of peer trust, two mechanisms close the remaining identity gaps:
 
-- **Signed identity (spoofing-proof):** set `TRUST_SECRET` to a shared secret and have the edge send the client IP in the `TRUST_HEADER` header (default `X-Real-Client-IP`) together with a lowercase hex HMAC-SHA256 of the exact header value in `<TRUST_HEADER>-Sig` (default `X-Real-Client-IP-Sig`). `TRUST_SECRET` is opaque key material and is used exactly as supplied, including any leading or trailing whitespace. The gateway accepts the identity only when the signature verifies, so a client cannot forge an identity even if a header value reaches the gateway un-sanitized. Without `TRUST_SECRET`, the gateway falls back to the conventional headers (`CF-Connecting-IP`, first valid `X-Forwarded-For`, `X-Real-IP`), which the edge must still sanitize. The fallback takes the left-most `X-Forwarded-For` entry, which is only trustworthy when the trusted edge overwrites that header. An edge that *appends* to a client-supplied `X-Forwarded-For` lets each client choose its own identity and so bypass `RATE_LIMIT`; in that case set `TRUST_SECRET`. The rule that trusted-peer headers are ignored from untrusted peers still holds regardless of the edge's behavior.
+- **Signed identity (spoofing-proof):** set `TRUST_SECRET` to a shared secret and have the edge send the client IP in the `TRUST_HEADER` header (default `X-Real-Client-IP`) together with a lowercase hex HMAC-SHA256 of the exact header value in `<TRUST_HEADER>-Sig` (default `X-Real-Client-IP-Sig`). `TRUST_SECRET` is opaque key material and is used exactly as supplied, including any leading or trailing whitespace. The gateway accepts the identity only when the signature verifies, so a client cannot forge an identity even if a header value reaches the gateway un-sanitized. Without `TRUST_SECRET`, the gateway falls back to the conventional headers (`CF-Connecting-IP`, first valid `X-Forwarded-For`, `X-Real-IP`), which the edge must still sanitize. The fallback takes the first valid `X-Forwarded-For` address (normally the left-most entry; malformed entries are skipped), which is only trustworthy when the trusted edge overwrites that header. An edge that *appends* to a client-supplied `X-Forwarded-For` lets each client choose its own identity and so bypass `RATE_LIMIT`; in that case set `TRUST_SECRET`. The rule that trusted-peer headers are ignored from untrusted peers still holds regardless of the edge's behavior.
 - **Strict identity (no silent proxy bucket):** with `TRUST_REQUIRE_IDENTITY=true` (the default), a non-loopback trusted peer that presents no valid identity receives `503` instead of being attributed to the proxy itself. Loopback peers are implicitly trusted and exempt from the strict identity requirement, so the container health check works without identity headers. Set it to `false` only if your platform sometimes forwards requests without any client-identity header.
 
 Rate identity is prefix-based: an actor controlling multiple routed IPv6 prefixes could still obtain multiple windows. That is a threat-model boundary for an anonymous public resolver — the per-prefix sliding window plus the bounded client table are the enforcement mechanism, and a shorter prefix (for example `/48`) can be selected with `IPV6_PREFIX`, at the cost of grouping more users into one identity.
@@ -122,7 +126,7 @@ For a direct local or container test, set `TRUST_PROXY=false`. The Dockerfile's 
 
 ## Shutdown behavior
 
-On `SIGINT`/`SIGTERM`, the gateway stops accepting new connections and drains in-flight DoH requests via a graceful HTTP shutdown (up to 5 seconds) before exiting, rather than dropping active requests immediately. `entrypoint.sh` records child exit statuses in a uniquely created, private temporary directory, avoiding PID collisions when multiple instances share a temporary volume. It shuts down in order: it first sends `SIGTERM` to the gateway and waits for it to exit, and only then stops Blocky, so Blocky keeps answering while requests drain. If either process exits on its own, the entrypoint stops the other one and exits with the first process's status; a signal-initiated shutdown exits `0`. The entrypoint polls the two processes' exit status once per second, but does so by waiting on a background `sleep`, so `SIGINT`/`SIGTERM` are acted on immediately rather than after the current poll interval. Shutdown also stops that pending `sleep`, so no poll process outlives the entrypoint. Neither process is given a startup delay: until Blocky is listening, `/healthz` returns `503` and DNS queries return `502`.
+On `SIGINT`/`SIGTERM`, the gateway stops accepting new connections and drains in-flight DoH requests via a graceful HTTP shutdown (up to 5 seconds) before exiting, rather than dropping active requests immediately. `entrypoint.sh` records the first supervised child-exit status in a uniquely created, private temporary directory. The status file is claimed with an exclusive create, so when both children exit between parent polls, the first supervisor to record completion wins rather than a fixed Blocky/gateway check order. The entrypoint then stops the other process and exits with that recorded status; a signal-initiated shutdown exits `0`. It shuts down in order: it first sends `SIGTERM` to the gateway and waits for it to exit, and only then stops Blocky, so Blocky keeps answering while requests drain. The entrypoint polls once per second, but does so by waiting on a background `sleep`, so `SIGINT`/`SIGTERM` are acted on immediately rather than after the current poll interval. Shutdown also stops that pending `sleep`, so no poll process outlives the entrypoint. Neither process is given a startup delay: until Blocky is listening, `/healthz` returns `503` and DNS queries return `502`.
 
 ## Configuration
 
@@ -130,7 +134,7 @@ Unset, empty, non-numeric, or out-of-range numeric values fall back to the defau
 
 | Variable | Default | Allowed range | Meaning |
 |---|---|---|---|
-| `PORT` | `8080` | 1024–65535 | Fixed public TCP listener port (a leading `:` is accepted; an empty or whitespace-only value selects `8080`). `entrypoint.sh` rejects port `0`, privileged ports, malformed values, and numbers above `65535`, because an ephemeral listener cannot be reached by the container health check. |
+| `PORT` | `8080` | 1024–65535 | Fixed public TCP listener port (a leading `:` and leading zeroes are accepted; an empty or whitespace-only value selects `8080`). `entrypoint.sh` rejects port `0`, privileged ports, malformed values, and numbers above `65535`, because an ephemeral listener cannot be reached by the container health check. |
 | `RATE_LIMIT` | `99` | 1–256 | Requests per client identity per 60-second sliding window. The window length is fixed. Identity is the exact IPv4 address, or the IPv6 address masked to `IPV6_PREFIX`. |
 | `IPV6_PREFIX` | `64` | 0–128 | Prefix length used to group IPv6 clients into one rate-limit identity. `0` restores exact per-address identity (the pre-grouping behavior). IPv4 clients are always individual. |
 | `MAX_CLIENTS` | `8192` | 1–32768 | Maximum client states in each rate-limiter table. DoH and `/healthz` use separate tables, so the combined ceiling is twice this value. |
@@ -186,34 +190,40 @@ docker build -t blocky-doh .
 docker run --rm -p 8080:8080 -e TRUST_PROXY=false blocky-doh
 ```
 
-To validate the Blocky configuration locally with the same pinned release, run `blocky validate -c config.yml` using a Blocky v0.37.0 binary. The Docker builder runs this command against the packaged config automatically.
+To validate the Blocky configuration locally with the same pinned release, run `blocky validate -c config.yml` using a Blocky v0.38.0 binary. The Docker builder runs this command against the packaged config automatically.
 
-To run the Go and shell checks without Docker, use Go 1.27 or newer (the Docker builder is pinned to Go 1.27.4):
+To run the Go and shell checks without Docker, use Go 1.27.5 or newer to match the Docker builder (the module itself declares Go 1.27). Set `GOTOOLCHAIN=local` to prevent automatic toolchain downloads, and use `CGO_ENABLED=0` to match the container build:
 
 ```sh
+export GOTOOLCHAIN=local
+export CGO_ENABLED=0
 sh -n entrypoint.sh
 go vet ./...
 go test -count=1 ./...
+# Optional stress repeat; the full suite already tests both exit orderings.
+go test -run '^TestEntrypointSupervisorKeepsFirstChildExitStatus$' -count=10
 # Optional: run the race detector when cgo is available.
 CGO_ENABLED=1 go test -race -count=1 ./...
-# Verify the static gateway build used by the container image.
-CGO_ENABLED=0 go build -trimpath -o doh-gateway .
+# Reproduce the static gateway build used by the container image.
+go build -trimpath -ldflags="-s -w" -o doh-gateway .
 ```
 
 For runtime-shell parity, the Go suite can also be run with BusyBox `sh` and `awk` first in `PATH`; the configuration-guard tests invoke both utilities through `PATH`. On Linux with BusyBox installed, run this from the project root to give those two applets priority without replacing the host tools:
 
 ```sh
+set -eu
 busybox_bin="$(command -v busybox)"
 busybox_dir="$(mktemp -d)"
 trap 'rm -rf "$busybox_dir"' EXIT
+"$busybox_bin" sh -n entrypoint.sh
 ln -s "$busybox_bin" "$busybox_dir/sh"
 ln -s "$busybox_bin" "$busybox_dir/awk"
 PATH="$busybox_dir:$PATH" go test -count=1 ./...
 ```
 
-This checks the listener guard with the same `sh` and `awk` applets supplied by the Alpine runtime image.
+This checks shell syntax with BusyBox itself, then runs the listener-guard regression suite with the same `sh` and `awk` applets supplied by the Alpine runtime image. `set -eu` makes the recipe stop at the first failed check.
 
-Run `shellcheck -s sh entrypoint.sh` as an optional extra check when ShellCheck is installed. The Go suite also executes the `entrypoint.sh` configuration guard against the shipped `config.yml` and 69 configuration and 19 `PORT` fixtures (valid and invalid YAML, including quoted keys, flow and block lists, privileged or TLS listeners, aliases and merge keys, document markers, and `freeBind` typing), so it must run from the project root with `config.yml` and `entrypoint.sh` present. Its other tests cover request decoding and validation, limiter and eviction behavior, upstream failure mapping, real HTTP chunked-transfer truncation, concurrency-slot release, trusted-proxy identity rules, byte-for-byte `TRUST_SECRET` environment loading and health-probe behavior. The Alpine builder runs them with BusyBox `sh` and `awk`, the same utilities the runtime image provides; local runs use the host's `sh` and `awk`. The Docker build also runs `sh -n` on the packaged `entrypoint.sh`.
+Run `shellcheck -s sh entrypoint.sh` as an optional extra check when ShellCheck is installed. The Go suite also executes the `entrypoint.sh` configuration guard against the shipped `config.yml` and 69 configuration and 20 `PORT` fixtures (valid and invalid YAML, including quoted keys, flow and block lists, privileged or TLS listeners, aliases and merge keys, document markers, and `freeBind` typing), so it must run from the project root with `config.yml` and `entrypoint.sh` present. Its other tests cover request decoding and validation, limiter and eviction behavior, upstream failure mapping, real HTTP chunked-transfer truncation, concurrency-slot release, trusted-proxy identity rules, byte-for-byte handling of the `TRUST_SECRET` HMAC key (whitespace is preserved in the verifier; the environment read itself is not unit-tested) and health-probe behavior. The Alpine builder runs them with BusyBox `sh` and `awk`, the same utilities the runtime image provides; local runs use the host's `sh` and `awk`. The Docker build also runs `sh -n` on the packaged `entrypoint.sh`.
 
 `docker-compose.yml` (service `hagezi-doh`, port `8080:8080`, `restart: unless-stopped`) pins `TRUST_PROXY=false` for the same reason: a plain local compose setup has no trusted load balancer in front, so forwarded headers must be ignored.
 
@@ -249,7 +259,7 @@ This project is a DNS resolver/DoH service, not a general-purpose HTTP/SOCKS pro
 | `config.yml` | Blocky configuration. |
 | `docker-compose.yml` | Local run with `TRUST_PROXY=false`. |
 | `.dockerignore` | Deny-by-default allow-list: only the files the Dockerfile `COPY`s (`go.mod`, `main.go`, `main_test.go`, `config.yml`, `entrypoint.sh`) enter the build context, so unrelated edits never invalidate the build cache. |
-| `.github/workflows/Keep-Alive.yml` | Scheduled workflow that refreshes `keep-alive.txt` so an inactive fork remains eligible for scheduled GitHub Actions. |
+| `.github/workflows/Keep-Alive.yml` | Workflow that runs daily at 03:17 UTC (and on manual dispatch), writes a new timestamp to `keep-alive.txt` and commits it with `[skip ci]`, so an inactive fork remains eligible for scheduled GitHub Actions. Every run produces a commit because the timestamp always changes. |
 | `keep-alive.txt` | Timestamp refreshed by the keep-alive workflow. |
 | `CHANGELOG.md` | Notes for the latest modification set. |
 | `LICENSE` | License text. |
