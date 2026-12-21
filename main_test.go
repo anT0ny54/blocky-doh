@@ -647,6 +647,126 @@ func TestDoHGETDecodesAndNormalizesToPOST(t *testing.T) {
 	}
 }
 
+func TestDoHGETRejectsDeclaredAndUnknownLengthBodies(t *testing.T) {
+	encoded := base64.RawURLEncoding.EncodeToString(testDNSQuery(0xA5))
+	cases := []struct {
+		name             string
+		contentLength    int64
+		transferEncoding []string
+	}{
+		{name: "declared content length", contentLength: 1},
+		{name: "unknown length", contentLength: -1},
+		{name: "chunked transfer", contentLength: -1, transferEncoding: []string{"chunked"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/dns-query?dns="+encoded, nil)
+			body := &trackingBody{}
+			req.Body = body
+			req.ContentLength = tc.contentLength
+			req.TransferEncoding = tc.transferEncoding
+			if _, err := decodeDoHQuery(httptest.NewRecorder(), req); !errors.Is(err, errUnexpectedBody) {
+				t.Fatalf("decodeDoHQuery error=%v; want %v", err, errUnexpectedBody)
+			}
+			if body.read {
+				t.Fatal("GET request body was read instead of rejected from its framing")
+			}
+		})
+	}
+}
+
+func TestDoHOptionsRejectsRequestBody(t *testing.T) {
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("backend must not be called for OPTIONS")
+	})
+	defer cleanup()
+	req := httptest.NewRequest(http.MethodOptions, "http://gateway.test/dns-query", nil)
+	body := &trackingBody{}
+	req.Body = body
+	req.ContentLength = 1
+	rec := httptest.NewRecorder()
+	s.handleDoH(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("OPTIONS with a body status=%d; want 400", rec.Code)
+	}
+	if body.read {
+		t.Fatal("OPTIONS request body was read instead of rejected from its framing")
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("OPTIONS error Access-Control-Allow-Origin=%q; want *", got)
+	}
+	if got := len(s.concurrent); got != 0 {
+		t.Fatalf("OPTIONS with a body occupied %d DNS concurrency slot(s); want 0", got)
+	}
+}
+
+type opaqueTestReader struct {
+	io.Reader
+}
+
+func TestDoHBodylessMethodsRejectBodiesOverHTTP2(t *testing.T) {
+	query := testDNSQuery(0xA6)
+	encoded := base64.RawURLEncoding.EncodeToString(query)
+	response := testDNSResponse(query)
+	backendCalls := 0
+	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		backendCalls++
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(response)
+	})
+	defer cleanup()
+
+	gateway := httptest.NewUnstartedServer(s.routes())
+	gateway.EnableHTTP2 = true
+	gateway.StartTLS()
+	defer gateway.Close()
+
+	client := gateway.Client()
+	cases := []struct {
+		name   string
+		method string
+		body   io.Reader
+		path   string
+		want   int
+	}{
+		{name: "bodyless GET", method: http.MethodGet, path: "/dns-query?dns=" + encoded, want: http.StatusOK},
+		{name: "GET with declared body", method: http.MethodGet, path: "/dns-query?dns=" + encoded, body: strings.NewReader("payload"), want: http.StatusBadRequest},
+		{name: "GET with unknown-length body", method: http.MethodGet, path: "/dns-query?dns=" + encoded, body: opaqueTestReader{Reader: strings.NewReader("payload")}, want: http.StatusBadRequest},
+		{name: "bodyless OPTIONS", method: http.MethodOptions, path: "/dns-query", want: http.StatusNoContent},
+		{name: "OPTIONS with declared body", method: http.MethodOptions, path: "/dns-query", body: strings.NewReader("payload"), want: http.StatusBadRequest},
+		{name: "OPTIONS with unknown-length body", method: http.MethodOptions, path: "/dns-query", body: opaqueTestReader{Reader: strings.NewReader("payload")}, want: http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, gateway.URL+tc.path, tc.body)
+			if err != nil {
+				t.Fatalf("create HTTP/2 request: %v", err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("send HTTP/2 request: %v", err)
+			}
+			_, readErr := io.Copy(io.Discard, resp.Body)
+			closeErr := resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read HTTP/2 response body: %v", readErr)
+			}
+			if closeErr != nil {
+				t.Fatalf("close HTTP/2 response body: %v", closeErr)
+			}
+			if resp.ProtoMajor != 2 {
+				t.Fatalf("request used %s; want HTTP/2", resp.Proto)
+			}
+			if resp.StatusCode != tc.want {
+				t.Fatalf("HTTP/2 %s status=%d; want %d", tc.method, resp.StatusCode, tc.want)
+			}
+		})
+	}
+	if backendCalls != 1 {
+		t.Fatalf("backend was called %d times; want only the bodyless GET", backendCalls)
+	}
+}
+
 func TestDoHOptionsHandler(t *testing.T) {
 	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("backend must not be called for OPTIONS")
@@ -1171,6 +1291,25 @@ func TestGatewayHealthReadyWhenBackendListenerAccepts(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != "ok" {
 		t.Fatalf("health body=%q; want ok", got)
+	}
+}
+
+func TestGatewayHealthRejectsRequestBody(t *testing.T) {
+	s := &server{backendAddr: "127.0.0.1:1", healthLimiter: newLimiter(1, time.Minute, 1)}
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/healthz", nil)
+	body := &trackingBody{}
+	req.Body = body
+	req.ContentLength = 1
+	rec := httptest.NewRecorder()
+	s.health(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("health request with a body status=%d; want 400", rec.Code)
+	}
+	if body.read {
+		t.Fatal("health request body was read instead of rejected from its framing")
+	}
+	if s.healthLimiter.clients != nil {
+		t.Fatal("health request with a body consumed a rate-limit state")
 	}
 }
 

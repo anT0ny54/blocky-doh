@@ -35,6 +35,7 @@ var (
 	errInvalidContentType  = errors.New("invalid content type")
 	errFailedReadDNSBody   = errors.New("failed to read dns message")
 	errNoClientIdentity    = errors.New("no valid client identity from trusted proxy")
+	errUnexpectedBody      = errors.New("request body not allowed for this method")
 )
 
 const (
@@ -76,7 +77,7 @@ const (
 	// trusted edge when TRUST_SECRET is configured.
 	defaultTrustHeader = "X-Real-Client-IP"
 	// gatewayVersion identifies this release in the startup log line.
-	gatewayVersion = "1.0.0"
+	gatewayVersion = "1.0.1"
 )
 
 type limitResult int
@@ -582,6 +583,10 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if requestHasBody(r) {
+		writeGatewayError(w, http.StatusBadRequest, errUnexpectedBody.Error())
+		return
+	}
 	// The health endpoint is public, so it gets its own coarse per-client-identity
 	// budget (independent of the DoH budget) on top of the cached probe. A nil
 	// healthLimiter (hand-built test servers) disables the budget.
@@ -651,8 +656,19 @@ func (s *server) upstreamFailed(w http.ResponseWriter, r *http.Request, ctx cont
 	writeGatewayError(w, status, "upstream DNS service unavailable")
 }
 
+// requestHasBody reports whether HTTP framing declares a request body. A
+// negative ContentLength means the length is unknown (for example, chunked);
+// TransferEncoding is checked explicitly as well. This avoids reading or
+// silently discarding payloads on methods whose contract is bodyless.
+func requestHasBody(r *http.Request) bool {
+	return r.ContentLength != 0 || len(r.TransferEncoding) != 0
+}
+
 func decodeDoHQuery(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Method == http.MethodGet {
+		if requestHasBody(r) {
+			return nil, errUnexpectedBody
+		}
 		// Reject oversized query strings before parsing them. The dns=
 		// parameter alone can never legitimately exceed the base64url
 		// encoding of the maximum DNS message, so a longer raw query is
@@ -906,6 +922,10 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 	if r.Method == http.MethodOptions {
+		if requestHasBody(r) {
+			writeGatewayError(w, http.StatusBadRequest, errUnexpectedBody.Error())
+			return
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "accept, content-type")
 		w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAge)

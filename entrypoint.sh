@@ -450,7 +450,10 @@ run_supervised() {
     fi
     exit 143
   }
-  trap forward_term INT TERM
+  # Only TERM is trapped. A background job starts with SIGINT ignored, and POSIX
+  # shells cannot trap an ignored signal, so an INT trap here never runs. The
+  # parent stops children with TERM (see stop_pid) and handles INT itself.
+  trap forward_term TERM
   "$@" &
   child_pid=$!
   status=0
