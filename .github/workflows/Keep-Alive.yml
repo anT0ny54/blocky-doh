@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: keep-fork-alive
+  group: keep-fork-alive-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -15,6 +15,7 @@ permissions:
 jobs:
   keep-alive:
     name: Create keep-alive commit
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -22,18 +23,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
+          # Resolve the branch when the job starts, not the event's possibly
+          # stale SHA if this run waited behind another keep-alive run.
+          ref: ${{ github.ref }}
           fetch-depth: 1
 
-      - name: Update keep-alive file
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          printf 'Last kept alive on: %s\n' "$timestamp" \
-            > keep-alive.txt
-
-      - name: Commit and push keep-alive update
+      - name: Update, commit, and push keep-alive file
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -41,9 +36,34 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -- keep-alive.txt
+          # A branch can advance after checkout. Each retry starts from its
+          # latest remote tip and recreates only this marker commit, avoiding
+          # rebase conflicts if another update also touched keep-alive.txt.
+          for attempt in 1 2 3; do
+            timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            printf 'Last kept alive on: %s\n' "$timestamp" \
+              > keep-alive.txt
+            git add -- keep-alive.txt
 
-          git commit \
-            -m "chore: update repository keep-alive [skip ci]"
+            # Two runs can land in the same UTC second. Do not fail the workflow
+            # by trying to create an empty commit when the timestamp is unchanged.
+            if git diff --cached --quiet; then
+              echo "Keep-alive timestamp is unchanged; skipping empty commit."
+              exit 0
+            fi
 
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+            git commit \
+              -m "chore: update repository keep-alive [skip ci]"
+
+            if git push origin "HEAD:${GITHUB_REF}"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Unable to push keep-alive commit after 3 attempts." >&2
+              exit 1
+            fi
+
+            echo "Push failed; refreshing branch tip before retry ${attempt}."
+            git fetch --no-tags origin "$GITHUB_REF"
+            git reset --hard FETCH_HEAD
+          done
