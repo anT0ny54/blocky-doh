@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -90,6 +91,34 @@ func (b *trackingBody) Read(_ []byte) (int, error) {
 
 func (b *trackingBody) Close() error {
 	return nil
+}
+
+func TestGatewayHTTPTimeoutsCoverRequestAndShutdownBudgets(t *testing.T) {
+	srv := newGatewayHTTPServer(":8080", http.NotFoundHandler())
+	if srv.ReadTimeout != httpReadTimeout {
+		t.Fatalf("HTTP ReadTimeout=%v; want %v", srv.ReadTimeout, httpReadTimeout)
+	}
+	minimumWriteTimeout := srv.ReadTimeout + backendRequestTimeout
+	if srv.WriteTimeout < minimumWriteTimeout {
+		t.Fatalf("HTTP WriteTimeout=%v; want at least ReadTimeout + backend deadline (%v)", srv.WriteTimeout, minimumWriteTimeout)
+	}
+	if srv.WriteTimeout != httpWriteTimeout {
+		t.Fatalf("HTTP WriteTimeout=%v; want configured budget %v", srv.WriteTimeout, httpWriteTimeout)
+	}
+	if httpShutdownTimeout < srv.WriteTimeout {
+		t.Fatalf("HTTP shutdown grace=%v; want at least the write budget %v", httpShutdownTimeout, srv.WriteTimeout)
+	}
+	if httpShutdownTimeout != httpWriteTimeout+time.Second {
+		t.Fatalf("HTTP shutdown grace=%v; want write budget plus 1s drain margin (%v)", httpShutdownTimeout, httpWriteTimeout+time.Second)
+	}
+}
+
+func TestLimiterTimestampUsesMonotonicElapsedTime(t *testing.T) {
+	start := time.Now()
+	end := start.Add(30 * time.Second)
+	if got := limiterTimestamp(end) - limiterTimestamp(start); got != int64(30*time.Second) {
+		t.Fatalf("30-second monotonic interval=%v; want %v", time.Duration(got), 30*time.Second)
+	}
 }
 
 func TestLimiterAllows99ThenRejects100thImmediateRequest(t *testing.T) {
@@ -232,7 +261,7 @@ func TestLimiterRetryAfterFindsOldestTimestampWhenOutOfOrder(t *testing.T) {
 		t.Fatalf("retryAfter=%v; want 29s from the oldest timestamp", retryAfter)
 	}
 	state := l.clients["203.0.113.10"]
-	if len(state.times) != 2 || state.times[0] != start.UnixNano() || state.times[1] != start.Add(30*time.Second).UnixNano() {
+	if len(state.times) != 2 || state.times[0] != limiterTimestamp(start) || state.times[1] != limiterTimestamp(start.Add(30*time.Second)) {
 		t.Fatalf("out-of-order timestamps were not kept sorted: %v", state.times)
 	}
 }
@@ -253,7 +282,7 @@ func TestLimiterCapsRetryAfterToWindowForOutOfOrderTimestamp(t *testing.T) {
 	if got := retryAfterSeconds(retryAfter); got != 60 {
 		t.Fatalf("Retry-After header seconds=%d; want 60", got)
 	}
-	if got := retryAfterDuration(start.Add(30*time.Second).UnixNano(), start, time.Minute); got != time.Minute {
+	if got := retryAfterDuration(limiterTimestamp(start.Add(30*time.Second)), limiterTimestamp(start), time.Minute); got != time.Minute {
 		t.Fatalf("future timestamp retryAfter=%v; want defensive 60s cap", got)
 	}
 }
@@ -297,8 +326,8 @@ func TestRetryAfterSecondsRoundsUpAndClamps(t *testing.T) {
 
 func TestRetryAfterDurationTreatsEpochOldestTimestampAsReal(t *testing.T) {
 	now := time.Unix(0, 0)
-	if got := retryAfterDuration(0, now, time.Minute); got != time.Minute {
-		t.Fatalf("retryAfterDuration(0, epoch, 1m)=%v; want 1m", got)
+	if got := retryAfterDuration(limiterTimestamp(now), limiterTimestamp(now), time.Minute); got != time.Minute {
+		t.Fatalf("retryAfterDuration(epoch, epoch, 1m)=%v; want 1m", got)
 	}
 }
 
@@ -307,7 +336,7 @@ func TestLimiterThrottlesEvictionScans(t *testing.T) {
 	now := time.Unix(6_000_000, 0)
 	stale := now.Add(-clientIdleTTL - time.Second)
 	l.clients = map[string]*clientState{
-		"198.51.100.1": {times: []int64{stale.UnixNano()}},
+		"198.51.100.1": {times: []int64{limiterTimestamp(stale)}},
 	}
 	l.lastEvict = now
 	if got := checkLimiter(l, "198.51.100.2", now.Add(500*time.Millisecond)); got != limitCapacity {
@@ -357,8 +386,8 @@ func TestLimiterEvictsStaleStateAtCapacity(t *testing.T) {
 	now := time.Now()
 	stale := now.Add(-clientIdleTTL - time.Second)
 	l.clients = map[string]*clientState{
-		"198.51.100.1": {times: []int64{stale.UnixNano()}},
-		"198.51.100.2": {times: []int64{now.UnixNano()}},
+		"198.51.100.1": {times: []int64{limiterTimestamp(stale)}},
+		"198.51.100.2": {times: []int64{limiterTimestamp(now)}},
 	}
 	if got := checkLimiter(l, "198.51.100.3", now); got != limitAllowed {
 		t.Fatalf("new client got %v; want allowed after stale-state eviction", got)
@@ -575,9 +604,11 @@ func TestDoHPOSTForwardsValidatedWireMessage(t *testing.T) {
 	query := testDNSQuery(0x21)
 	response := testDNSResponse(query)
 	gotMethod := ""
+	gotUserAgent := ""
 	var gotBody []byte
 	s, cleanup := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
+		gotUserAgent = r.Header.Get("User-Agent")
 		gotBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.WriteHeader(http.StatusOK)
@@ -590,6 +621,9 @@ func TestDoHPOSTForwardsValidatedWireMessage(t *testing.T) {
 	}
 	if gotMethod != http.MethodPost {
 		t.Fatalf("backend method=%q; want POST", gotMethod)
+	}
+	if want := "hagezi-doh/" + gatewayVersion; gotUserAgent != want {
+		t.Fatalf("backend User-Agent=%q; want %q", gotUserAgent, want)
 	}
 	if !bytes.Equal(gotBody, query) {
 		t.Fatalf("backend body differs from request")
@@ -2361,6 +2395,7 @@ func TestEntrypointPublicPortGuard(t *testing.T) {
 		{name: "normal port", port: "8080"},
 		{name: "leading colon", port: ":8080"},
 		{name: "leading and trailing whitespace", port: " 8080 "},
+		{name: "non-breaking spaces are not trimmed", port: "\u00a08080\u00a0", wantReject: true},
 		{name: "leading zeroes", port: "01024"},
 		{name: "long leading-zero prefix", port: "000000000000000000000000000000001024"},
 		{name: "maximum TCP port", port: "65535"},
@@ -2630,5 +2665,153 @@ func TestDoHAcceptsCleanEOFForUnknownLengthUpstreamBody(t *testing.T) {
 	rec := postDoH(s, query, "")
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), response) {
 		t.Fatalf("status=%d body=%x; want a valid 200 DNS response for a clean unknown-length EOF", rec.Code, rec.Body.Bytes())
+	}
+}
+
+// processRunning reports whether pid is alive. A zombie or a reaped PID counts
+// as stopped, because the process has already exited.
+func processRunning(pid int) bool {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// The format is "pid (comm) state ...", and comm may contain spaces or
+	// parentheses, so the state is the field after the last ')'.
+	i := bytes.LastIndexByte(data, ')')
+	if i < 0 || i+2 >= len(data) {
+		return true
+	}
+	state := data[i+2]
+	return state != 'Z' && state != 'X'
+}
+
+// writeStandInProgram writes a shell program that records its PID and then
+// replaces itself with sleep, so the recorded PID is the running process.
+func writeStandInProgram(t *testing.T, dir, name, pidFile string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	body := "#!/bin/sh\necho $$ > " + pidFile + "\nexec sleep 300\n"
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+		t.Fatalf("write stand-in %s: %v", name, err)
+	}
+	return path
+}
+
+// readStandInPID waits until a stand-in has recorded its PID.
+func readStandInPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("stand-in did not record its PID in %s", pidFile)
+	return 0
+}
+
+// TestEntrypointSignalsStopSupervisedChildren runs the real entrypoint with
+// stand-in Blocky and gateway programs. Each catchable shutdown signal must
+// stop both children and remove the supervision directory. Before HUP and QUIT
+// were trapped, a HUP ended the shell without its EXIT cleanup, leaving both
+// children running as orphans.
+func TestEntrypointSignalsStopSupervisedChildren(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("process-state checks need Linux /proc")
+	}
+	for _, name := range []string{"sh", "sleep"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("%s is not available: %v", name, err)
+		}
+	}
+	script, err := os.ReadFile("entrypoint.sh")
+	if err != nil {
+		t.Fatalf("read entrypoint.sh: %v", err)
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			tempDir := t.TempDir()
+			configPath := filepath.Join(tempDir, "config.yml")
+			config := "ports:\n  dns: 127.0.0.1:5353\n  http: 127.0.0.1:8053\n"
+			if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			blockyPIDFile := filepath.Join(tempDir, "blocky.pid")
+			gatewayPIDFile := filepath.Join(tempDir, "gateway.pid")
+			blockyStub := writeStandInProgram(t, tempDir, "blocky-stub", blockyPIDFile)
+			gatewayStub := writeStandInProgram(t, tempDir, "gateway-stub", gatewayPIDFile)
+
+			body := string(script)
+			for _, edit := range [][2]string{
+				{"BLOCKY_CONFIG=/etc/blocky/config.yml", "BLOCKY_CONFIG=" + configPath},
+				{"run_supervised /blocky --config", "run_supervised " + blockyStub + " --config"},
+				{"run_supervised /doh-gateway &", "run_supervised " + gatewayStub + " &"},
+			} {
+				if strings.Count(body, edit[0]) != 1 {
+					t.Fatalf("entrypoint.sh no longer contains %q exactly once", edit[0])
+				}
+				body = strings.Replace(body, edit[0], edit[1], 1)
+			}
+			entrypoint := filepath.Join(tempDir, "entrypoint.sh")
+			if err := os.WriteFile(entrypoint, []byte(body), 0o700); err != nil {
+				t.Fatalf("write entrypoint copy: %v", err)
+			}
+
+			env := make([]string, 0, len(os.Environ())+2)
+			for _, entry := range os.Environ() {
+				if !strings.HasPrefix(entry, "PORT=") && !strings.HasPrefix(entry, "TMPDIR=") {
+					env = append(env, entry)
+				}
+			}
+			cmd := exec.Command("sh", entrypoint)
+			cmd.Env = append(env, "PORT=8080", "TMPDIR="+tempDir)
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start entrypoint: %v", err)
+			}
+			waited := make(chan error, 1)
+			go func() { waited <- cmd.Wait() }()
+			defer func() {
+				_ = cmd.Process.Kill()
+			}()
+
+			blockyPID := readStandInPID(t, blockyPIDFile)
+			gatewayPID := readStandInPID(t, gatewayPIDFile)
+			for _, pid := range []int{blockyPID, gatewayPID} {
+				p := pid
+				t.Cleanup(func() { _ = syscall.Kill(p, syscall.SIGKILL) })
+			}
+
+			if err := syscall.Kill(cmd.Process.Pid, sig); err != nil {
+				t.Fatalf("send %v to entrypoint: %v", sig, err)
+			}
+			select {
+			case err := <-waited:
+				if err != nil {
+					t.Fatalf("entrypoint exited with error after %v: %v", sig, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("entrypoint did not exit within 10s after %v", sig)
+			}
+
+			for _, child := range []struct {
+				name string
+				pid  int
+			}{{"blocky", blockyPID}, {"gateway", gatewayPID}} {
+				deadline := time.Now().Add(3 * time.Second)
+				for processRunning(child.pid) && time.Now().Before(deadline) {
+					time.Sleep(20 * time.Millisecond)
+				}
+				if processRunning(child.pid) {
+					t.Fatalf("%s child (pid %d) is still running after %v: orphaned", child.name, child.pid, sig)
+				}
+			}
+			leftovers, _ := filepath.Glob(filepath.Join(tempDir, "doh-gateway-status.*"))
+			if len(leftovers) != 0 {
+				t.Fatalf("supervision directory leaked after %v: %v", sig, leftovers)
+			}
+		})
 	}
 }

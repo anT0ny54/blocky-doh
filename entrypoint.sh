@@ -399,9 +399,15 @@ reject_public_port() {
   exit 1
 }
 
-validate_public_port() {
+# Isolate locale-sensitive character classes so [[:space:]] has its ASCII
+# POSIX meaning even when the container inherits a UTF-8 or other locale.
+validate_public_port() (
+  LC_ALL=C
+  export LC_ALL
   port_value=${PORT:-}
-  # Match strings.TrimSpace in main.go for leading/trailing shell whitespace.
+  # Trim ASCII whitespace only (space, tab, LF, VT, FF, CR). main.go's
+  # strings.TrimSpace also strips Unicode spaces such as U+00A0; those are
+  # refused here instead, so an unusual PORT fails closed at startup.
   port_value=${port_value#"${port_value%%[![:space:]]*}"}
   port_value=${port_value%"${port_value##*[![:space:]]}"}
   [ -n "$port_value" ] || return 0
@@ -426,7 +432,7 @@ validate_public_port() {
       [ "$port_value" -lt 1024 ] || [ "$port_value" -gt 65535 ]; then
     reject_public_port
   fi
-}
+)
 validate_public_port
 
 # The YAML guard above is the only configuration parser. It already requires
@@ -443,17 +449,19 @@ FIRST_EXIT_STATUS="$STATUS_DIR/first-exit"
 run_supervised() {
   child_pid=0
   forward_term() {
-    trap '' INT TERM
+    trap '' INT TERM HUP
     if [ "$child_pid" -gt 0 ]; then
       kill -TERM "$child_pid" 2>/dev/null || :
       wait "$child_pid" 2>/dev/null || :
     fi
     exit 143
   }
-  # Only TERM is trapped. A background job starts with SIGINT ignored, and POSIX
-  # shells cannot trap an ignored signal, so an INT trap here never runs. The
-  # parent stops children with TERM (see stop_pid) and handles INT itself.
-  trap forward_term TERM
+  # A background job starts with SIGINT and SIGQUIT ignored, and POSIX shells
+  # cannot trap an ignored signal, so only TERM and HUP are trapped here. HUP is
+  # not ignored: a hangup sent to the process group would otherwise end this
+  # subshell and orphan its child. The parent stops children with TERM (see
+  # stop_pid) and handles INT and QUIT itself.
+  trap forward_term TERM HUP
   "$@" &
   child_pid=$!
   status=0
@@ -481,7 +489,7 @@ shutdown() {
     return 0
   fi
   SHUTDOWN_DONE=1
-  trap '' INT TERM
+  trap '' INT TERM HUP QUIT
   set +e
   # The poll loop may be blocked on its one-second sleep; stop it too, so it
   # does not outlive the entrypoint as an orphan. Then drain the gateway
@@ -497,7 +505,7 @@ on_signal() {
   exit 0
 }
 
-trap on_signal INT TERM
+trap on_signal INT TERM HUP QUIT
 trap shutdown EXIT
 
 run_supervised /blocky --config "$BLOCKY_CONFIG" &

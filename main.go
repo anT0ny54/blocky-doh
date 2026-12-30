@@ -62,6 +62,15 @@ const (
 	evictInterval         = time.Second
 	sweepInterval         = 60 * time.Second
 	logInterval           = 10 * time.Second
+	// The HTTP write deadline covers handler work, including request-body reads.
+	// Leave enough time for the full bounded read phase, the backend exchange,
+	// and a small response-writing margin.
+	httpReadTimeout       = 5 * time.Second
+	backendRequestTimeout = 3 * time.Second
+	httpWriteTimeout      = httpReadTimeout + backendRequestTimeout + time.Second
+	// Shutdown must outlast the longest configured request/write deadline so
+	// an in-flight request is not cut off before the server's own timeout.
+	httpShutdownTimeout = httpWriteTimeout + time.Second
 	// defaultIPv6Prefix groups IPv6 clients into one rate-limit identity per
 	// routed prefix so address rotation inside a single prefix cannot mint
 	// additional windows. 0 disables grouping (exact per-address identity).
@@ -77,7 +86,7 @@ const (
 	// trusted edge when TRUST_SECRET is configured.
 	defaultTrustHeader = "X-Real-Client-IP"
 	// gatewayVersion identifies this release in the startup log line.
-	gatewayVersion = "1.0.1"
+	gatewayVersion = "1.0.2"
 )
 
 type limitResult int
@@ -87,6 +96,16 @@ const (
 	limitRateLimited
 	limitCapacity
 )
+
+// limiterClockOrigin gives accepted-request timestamps a monotonic time base.
+// time.Time values returned by time.Now retain their monotonic reading, so wall
+// clock corrections cannot expire a client's live rate-limit budget early.
+// Injected times without a monotonic reading still work as deterministic clocks.
+var limiterClockOrigin = time.Now()
+
+func limiterTimestamp(now time.Time) int64 {
+	return int64(now.Sub(limiterClockOrigin))
+}
 
 type clientState struct {
 	mu    sync.Mutex
@@ -159,7 +178,8 @@ func (l *limiter) checkWithClock(ip string, nowFunc func() time.Time) (limitResu
 	state.mu.Lock()
 	l.mu.Unlock()
 	now := nowFunc()
-	cutoff := now.Add(-l.window).UnixNano()
+	timestamp := limiterTimestamp(now)
+	cutoff := timestamp - int64(l.window)
 	// Timestamps are kept sorted, so expire the old prefix with a binary
 	// search instead of scanning every request in the client's window.
 	firstLive := sort.Search(len(state.times), func(i int) bool {
@@ -173,30 +193,29 @@ func (l *limiter) checkWithClock(ip string, nowFunc func() time.Time) (limitResu
 		state.times = state.times[:len(state.times)-firstLive]
 	}
 	if len(state.times) >= l.rate {
-		retryAfter := retryAfterDuration(state.times[0], now, l.window)
+		retryAfter := retryAfterDuration(state.times[0], timestamp, l.window)
 		state.mu.Unlock()
 		return limitRateLimited, retryAfter
 	}
-	ts := now.UnixNano()
-	// The production clock is sampled while the client lock is held, so
-	// ordinary arrivals append at the end. Keep the slice sorted as a fallback
-	// for clock regressions and deterministic out-of-order test timestamps.
-	if len(state.times) == 0 || ts >= state.times[len(state.times)-1] {
-		state.times = append(state.times, ts)
+	// The production monotonic clock is sampled while the client lock is held,
+	// so ordinary arrivals append at the end. Keep the slice sorted as a fallback
+	// for deterministic or otherwise out-of-order supplied clock timestamps.
+	if len(state.times) == 0 || timestamp >= state.times[len(state.times)-1] {
+		state.times = append(state.times, timestamp)
 	} else {
 		index := sort.Search(len(state.times), func(i int) bool {
-			return state.times[i] >= ts
+			return state.times[i] >= timestamp
 		})
 		state.times = append(state.times, 0)
 		copy(state.times[index+1:], state.times[index:len(state.times)-1])
-		state.times[index] = ts
+		state.times[index] = timestamp
 	}
 	state.mu.Unlock()
 	return limitAllowed, 0
 }
 
 func (l *limiter) evictStaleLocked(now time.Time) {
-	cutoff := now.Add(-l.idleTTL).UnixNano()
+	cutoff := limiterTimestamp(now) - int64(l.idleTTL)
 	for ip, state := range l.clients {
 		state.mu.Lock()
 		// Timestamps are sorted, so the last one is the newest. A client with
@@ -210,10 +229,10 @@ func (l *limiter) evictStaleLocked(now time.Time) {
 	}
 }
 
-func retryAfterDuration(oldest int64, now time.Time, window time.Duration) time.Duration {
-	wait := time.Unix(0, oldest).Add(window).Sub(now)
-	// A clock regression or deterministic test can put an older timestamp after
-	// a newer observation. Never advertise a wait longer than the configured
+func retryAfterDuration(oldest, now int64, window time.Duration) time.Duration {
+	wait := time.Duration(oldest-now) + window
+	// A deterministic or injected clock can put an older timestamp after a newer
+	// observation. Never advertise a wait longer than the configured
 	// window, and never less than one second.
 	return max(time.Second, min(wait, max(window, time.Second)))
 }
@@ -862,12 +881,8 @@ func validateDNSMessage(message []byte, response bool) error {
 	if records > maxDNSResourceRecords {
 		return errors.New("dns resource record count exceeds limit")
 	}
-	// Exactly one question (checked above) needs at least a root label byte
-	// plus 4 question bytes; every resource record needs at least a root
-	// label byte plus 10 fixed bytes.
-	if 5+records*11 > len(message)-12 {
-		return errors.New("dns section counts exceed message size")
-	}
+	// The record walk below bounds every read against the message length, so a
+	// count that the message cannot hold is reported as a truncated record.
 	offset, err := walkDNSName(message, 12, nil)
 	if err != nil {
 		return err
@@ -994,7 +1009,7 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	if !admit(w, decision, retryAfter) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), backendRequestTimeout)
 	defer cancel()
 	backendReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.backendURL, bytes.NewReader(query))
 	if err != nil {
@@ -1003,7 +1018,8 @@ func (s *server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	}
 	backendReq.Header.Set("Content-Type", "application/dns-message")
 	backendReq.Header.Set("Accept", "application/dns-message")
-	backendReq.Header.Set("User-Agent", "hagezi-doh/1.0")
+	// Keep the backend's user-agent version aligned with the gateway release.
+	backendReq.Header.Set("User-Agent", "hagezi-doh/"+gatewayVersion)
 	resp, err := s.client.Do(backendReq)
 	if err != nil {
 		// A client disconnect cancels the request context and needs no response.
@@ -1098,6 +1114,18 @@ func (s *server) routes() *http.ServeMux {
 	return mux
 }
 
+func newGatewayHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
 func main() {
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -1171,15 +1199,7 @@ func main() {
 		trustHeader:    trustHeader,
 		requireIdent:   requireIdent,
 	}
-	srv := &http.Server{
-		Addr:              port,
-		Handler:           s.routes(),
-		ReadHeaderTimeout: 2 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      5 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    maxHeaderBytes,
-	}
+	srv := newGatewayHTTPServer(port, s.routes())
 	log.Printf("DoH gateway %s starting on %s; rate=%d requests/%.0fs sliding window; maxClients=%d; maxConcurrent=%d; trustProxy=%t; ipv6Prefix=/%d; healthRate=%d; trustedProxies=%d; trustSecret=%t; requireIdentity=%t", gatewayVersion, port, rate, defaultWindow.Seconds(), maxClients, maxConcurrent, trustProxy, v6Prefix, healthRate, len(trustedProxies), trustSecret != "", requireIdent)
 	serveErr := make(chan error, 1)
 	sigCh := make(chan os.Signal, 1)
@@ -1194,7 +1214,7 @@ func main() {
 		}
 	case sig := <-sigCh:
 		log.Printf("received %s; draining in-flight requests", sig)
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 		defer shutdownCancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("graceful shutdown did not complete cleanly: %v", err)
